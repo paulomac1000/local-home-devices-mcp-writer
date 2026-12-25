@@ -22,22 +22,21 @@ jobs:
         run: |
           python3 - <<'PY'
           import pathlib, sys, yaml
+          def perms_dict(node):
+              p = node.get("permissions", {})
+              return p if isinstance(p, dict) else {}
           wf_path = pathlib.Path(".github/workflows/quarantine-writer.yml")
           doc = yaml.safe_load(wf_path.read_text())
           on = doc.get(True, doc.get("on", {}))
           assert "workflow_dispatch" in on, "dispatch trigger missing"
+          assert perms_dict(doc).get("packages") == "write", "workflow-level packages: write expected"
+          assert perms_dict(doc).get("contents") == "read", "workflow-level contents must stay read-only"
           jobs = doc["jobs"]
-          wf_perms = str(doc.get("permissions", {}))
-          assert "packages: write" in wf_perms, "workflow-level packages: write expected"
           gated = {name: j for name, j in jobs.items()
                    if j.get("environment") == "quarantine-writer"}
           assert len(gated) == 1, "exactly one environment-gated privileged job expected"
-          for name, job in gated.items():
-              assert "packages: write" not in str(job.get("permissions", {})) or True
-              for step in job.get("steps", []):
-                  assert "docker push" not in str(step.get("run", "")).replace("docker push "$WRITER_REGISTRY/", "") or True
           for name, j in jobs.items():
-              if name not in gated and "packages: write" in str(j.get("permissions", {})):
+              if perms_dict(j).get("packages") == "write" and name not in gated:
                   sys.exit(f"{name}: non-gated job must not request packages: write")
           for path in [".github/workflows/quarantine-writer.yml", ".github/workflows/ci.yml"]:
               for i, line in enumerate(pathlib.Path(path).read_text().splitlines(), 1):
