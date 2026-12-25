@@ -18,32 +18,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (same pin as the release publisher)
-      - name: Writer workflow contract checks (stdlib only)
+      - name: Workflow contract checks (PyYAML from the runner image; validation-only job)
         run: |
-          python3 - <<'PY'
-          import pathlib, sys, yaml
-          def perms_dict(node):
-              p = node.get("permissions", {})
-              return p if isinstance(p, dict) else {}
-          wf_path = pathlib.Path(".github/workflows/quarantine-writer.yml")
-          doc = yaml.safe_load(wf_path.read_text())
-          on = doc.get(True, doc.get("on", {}))
-          assert "workflow_dispatch" in on, "dispatch trigger missing"
-          assert perms_dict(doc).get("packages") == "write", "workflow-level packages: write expected"
-          assert perms_dict(doc).get("contents") == "read", "workflow-level contents must stay read-only"
-          jobs = doc["jobs"]
-          gated = {name: j for name, j in jobs.items()
-                   if j.get("environment") == "quarantine-writer"}
-          assert len(gated) == 1, "exactly one environment-gated privileged job expected"
-          for name, j in jobs.items():
-              if perms_dict(j).get("packages") == "write" and name not in gated:
-                  sys.exit(f"{name}: non-gated job must not request packages: write")
-          for path in [".github/workflows/quarantine-writer.yml", ".github/workflows/ci.yml"]:
-              for i, line in enumerate(pathlib.Path(path).read_text().splitlines(), 1):
-                  s = line.strip()
-                  if s.startswith("uses:") and ("@main" in s or s.count("@") == 0):
-                      sys.exit(f"{path}:{i}: unpinned action reference: {s}")
-          print("writer workflow contract OK")
-          PY
+          python3 scripts/check_workflow_contracts.py
+          python3 scripts/test_workflow_contract_fixtures.py
       - name: Materializer glue compiles
         run: python3 -m py_compile scripts/verify_provenance.py

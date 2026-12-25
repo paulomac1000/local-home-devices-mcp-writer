@@ -1,0 +1,33 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import pytest
+
+import rehearsal_support
+
+
+@pytest.fixture(scope="session")
+def session_dir(tmp_path_factory):
+    return rehearsal_support.session_dir.__wrapped__(tmp_path_factory)
+
+
+@pytest.fixture(scope="session")
+def candidate_zip(session_dir):
+    return rehearsal_support.candidate_zip.__wrapped__(session_dir)
+
+
+@pytest.fixture(scope="session")
+def candidate_metadata(candidate_zip):
+    return rehearsal_support.build_candidate_metadata(candidate_zip)
+
+
+@pytest.fixture(scope="session")
+def quarantine_registry(session_dir):
+    yield from rehearsal_support.quarantine_registry.__wrapped__(session_dir)
+
+
+@pytest.fixture(scope="session")
+def promotion_registry(session_dir):
+    yield from rehearsal_support.promotion_registry.__wrapped__(session_dir)

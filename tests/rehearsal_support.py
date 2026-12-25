@@ -1,0 +1,811 @@
+"""Behavioral rehearsal support for the quarantine writer and publisher chain.
+
+The harness executes the production scripts that the workflows run — extracted
+verbatim from the workflow YAML (parameterized only by environment so a
+disposable registry can replace ghcr.io) — against a controlled provider and
+disposable registries. Nothing here is a parallel implementation:
+
+- ``run_step`` pulls a step's ``run:`` script out of the real workflow YAML and
+  executes it under ``bash`` with a simulated ``GITHUB_ENV``/``GITHUB_OUTPUT``.
+- the provider is controlled through a mock ``gh`` shim on ``PATH``; the mock
+  serves metadata consistent with the real candidate artifact digests, so the
+  writer's verification logic is exercised against plausible provider answers.
+- the candidate image bytes are the real artifact bytes downloaded once from
+  the provider with the GitHub client (cached), so docker load, the registry
+  push, the skopeo promotion and the mock runtime acceptance run on the exact
+  candidate image, not on a stand-in.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import time
+import zipfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WRITER_WORKFLOW = REPO_ROOT / ".github/workflows/quarantine-writer.yml"
+
+# The qualified candidate revision and its real provider artifacts. The mock
+# provider metadata reuses the real provider archive digest so the rehearsal
+# binds the same bytes the production chain would transfer.
+REVISION = "70c1f4dc018491aca4f4b776058c83b6f836c177"
+CANDIDATE_REPOSITORY = "paulomac1000/local-home-devices-mcp"
+REAL_RUN_ID = "50856910245"
+REAL_ARTIFACT_ID = "17461609829"
+REAL_ARTIFACT_NAME = "image-eccdd03352af78cadd1d7d9a8e49848e51caf79f"
+REAL_PROVIDER_ARCHIVE_DIGEST = (
+    "sha256:5a981a1900815e16a709ec69aea896cad1cac287c8b2be524bba06e199bd98d1"
+)
+PRODUCTION_REPOSITORY = "paulomac1000/local-home-devices-mcp"
+LHD_PUBLISH_YML = Path(
+    os.environ.get(
+        "LHD_PUBLISH_YML",
+        "/home/pablo/src/local-home-devices-mcp/.github/workflows/publish.yml",
+    )
+)
+
+REGISTRY_A_PORT = int(os.environ.get("REHEARSAL_REGISTRY_A_PORT", "15055"))
+REGISTRY_B_PORT = int(os.environ.get("REHEARSAL_REGISTRY_B_PORT", "15056"))
+REGISTRY_A = f"127.0.0.1:{REGISTRY_A_PORT}"
+REGISTRY_B = f"127.0.0.1:{REGISTRY_B_PORT}"
+QUARANTINE_REPOSITORY = "synthetic-local-home-devices-mcp-quarantine"
+REGISTRY_USER = "rehearsal-writer"
+REGISTRY_PASSWORD = "rehearsal-password"
+
+requires_docker = pytest.mark.skipif(
+    shutil.which("docker") is None or shutil.which("skopeo") is None,
+    reason="docker and skopeo are required for the behavioral rehearsal",
+)
+
+
+def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", *args], capture_output=True, text=True, check=check,
+        timeout=600, stdin=subprocess.DEVNULL,
+    )
+
+
+def sha256_file(path: Path) -> str:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# --------------------------------------------------------------------------
+# workflow script extraction
+# --------------------------------------------------------------------------
+
+def load_workflow(path: Path) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def step_script(workflow: dict, job: str, step_name: str) -> str:
+    for step in workflow["jobs"][job]["steps"]:
+        if step.get("name") == step_name:
+            script = step.get("run")
+            if script is None:
+                raise AssertionError(f"step {step_name!r} in {job} has no run script")
+            return script
+    raise AssertionError(f"step {step_name!r} not found in job {job}")
+
+
+def step_ids(workflow: dict, job: str) -> dict[str, str]:
+    """Map step name -> step id so harness can consume `steps.*.outputs`."""
+    ids: dict[str, str] = {}
+    for step in workflow["jobs"][job]["steps"]:
+        name = step.get("name")
+        if name and step.get("id"):
+            ids[name] = step["id"]
+    return ids
+
+
+class StepResult:
+    def __init__(self, proc: subprocess.CompletedProcess[str], env_file: Path, out_file: Path):
+        self.proc = proc
+        self.env = _read_kv(env_file)
+        self.outputs = _read_kv(out_file)
+
+    @property
+    def ok(self) -> bool:
+        return self.proc.returncode == 0
+
+
+def _read_kv(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.exists():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.startswith("#"):
+            key, _, value = line.partition("=")
+            values.setdefault(key.strip(), value)
+    return values
+
+
+def run_step(
+    script: str,
+    env: dict[str, str],
+    *,
+    workdir: Path | None = None,
+    cwd: Path | None = None,
+    path_prepend: list[Path] | None = None,
+    timeout: int = 900,
+) -> StepResult:
+    """Execute one workflow step script verbatim under bash."""
+    workdir = workdir or REPO_ROOT
+    workdir.mkdir(parents=True, exist_ok=True)
+    cwd = cwd or workdir
+    env_file = workdir / ".github_env"
+    out_file = workdir / ".github_output"
+    env_file.write_text("", encoding="utf-8")
+    out_file.write_text("", encoding="utf-8")
+    step_env = dict(os.environ)
+    step_env.update(env)
+    step_env["GITHUB_ENV"] = str(env_file)
+    step_env["GITHUB_OUTPUT"] = str(out_file)
+    step_env.setdefault("RUNNER_TEMP", str(workdir / "runner-temp"))
+    Path(step_env["RUNNER_TEMP"]).mkdir(parents=True, exist_ok=True)
+    if path_prepend:
+        step_env["PATH"] = os.pathsep.join(str(p) for p in path_prepend) + os.pathsep + step_env["PATH"]
+    proc = subprocess.run(
+        ["bash", "-c", script],
+        cwd=cwd,
+        env=step_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+    )
+    result = StepResult(proc, env_file, out_file)
+    # GITHUB_ENV values persist for later steps in a real job.
+    for key, value in result.env.items():
+        os.environ.pop(key, None)
+    return result
+
+
+_EXPR = __import__("re").compile(r"\$\{\{\s*(.*?)\s*\}\}")
+
+
+def render_expressions(script: str, env: dict[str, str], out_files: dict[str, Path]) -> str:
+    """Render the Actions expressions the harness can resolve locally.
+
+    ``steps.<id>.outputs.<key>`` reads the harness-recorded output file;
+    ``env.<NAME>`` reads the composed job environment. ``needs``/``vars``/
+    ``secrets`` expressions never appear inside ``run:`` scripts in these
+    workflows (their values arrive via ``env:`` blocks, which the harness
+    supplies directly).
+    """
+    import re as _re
+
+    def substitute(match: "_re.Match[str]") -> str:
+        expression = match.group(1).strip()
+        steps_ref = _re.fullmatch(r"steps\.(\w+)\.outputs\.(\w+)", expression)
+        if steps_ref:
+            source = out_files.get(steps_ref.group(1))
+            if source is None:
+                return ""
+            values = _read_kv(source)
+            return values.get(steps_ref.group(2), "")
+        env_ref = _re.fullmatch(r"env\.(\w+)", expression)
+        if env_ref:
+            return env.get(env_ref.group(1), "")
+        return match.group(0)
+
+    return _EXPR.sub(substitute, script)
+
+
+class JobRunner:
+    """Runs consecutive steps of one job, persisting GITHUB_ENV like Actions."""
+
+    def __init__(self, workdir: Path, path_prepend: list[Path] | None = None,
+                 cwd: Path | None = None):
+        self.workdir = workdir
+        self.cwd = cwd or REPO_ROOT
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.env_file = workdir / ".github_env"
+        self.out_files: dict[str, Path] = {}
+        self.path_prepend = path_prepend or []
+        self.env: dict[str, str] = {}
+        self.env_file.write_text("", encoding="utf-8")
+
+    def run(self, script: str, env: dict[str, str], step_id: str | None = None) -> StepResult:
+        job_env = _read_kv(self.env_file)
+        job_env.update(env)
+        if step_id:
+            out_file = self.workdir / f".out_{step_id}"
+            out_file.write_text("", encoding="utf-8")
+            self.out_files[step_id] = out_file
+        else:
+            out_file = self.workdir / ".github_output"
+            out_file.write_text("", encoding="utf-8")
+        script = render_expressions(script, job_env, self.out_files)
+        step_env = dict(os.environ)
+        step_env.update(job_env)
+        step_env["GITHUB_ENV"] = str(self.env_file)
+        step_env["GITHUB_OUTPUT"] = str(out_file)
+        step_env.setdefault("RUNNER_TEMP", str(self.workdir / "runner-temp"))
+        Path(step_env["RUNNER_TEMP"]).mkdir(parents=True, exist_ok=True)
+        if self.path_prepend:
+            step_env["PATH"] = (
+                os.pathsep.join(str(p) for p in self.path_prepend)
+                + os.pathsep
+                + step_env["PATH"]
+            )
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            cwd=self.cwd,
+            env=step_env,
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        self.env = _read_kv(self.env_file)
+        return StepResult(proc, self.env_file, out_file)
+
+
+# --------------------------------------------------------------------------
+# controlled provider: mock gh shim
+# --------------------------------------------------------------------------
+
+MOCK_GH = r'''
+#!/usr/bin/env python3
+"""Controlled `gh` shim serving recorded provider responses."""
+import json, os, sys
+from pathlib import Path
+
+STORE = Path(os.environ["MOCK_PROVIDER_STORE"])
+store = json.loads(STORE.read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+log = Path(os.environ["MOCK_GH_LOG"])
+with log.open("a", encoding="utf-8") as handle:
+    handle.write(json.dumps(argv) + "\n")
+
+failures = store.get("force_failures", {})
+
+if argv[:2] == ["api"] or (argv[:1] == ["run"] and argv[1:2] == ["watch"]):
+    pass
+
+def _jq_group(expression, pattern):
+    import re as _re
+    match = _re.search(pattern, expression)
+    return match.group(1) if match else ""
+
+
+if argv[0] == "api":
+    args = argv[1:]
+    path = next((a for a in args if a.startswith("repos/")), "")
+    flags = [a for a in args if a != path]
+    jq = ""
+    if "--jq" in flags:
+        jq = args[args.index("--jq") + 1]
+    if any("2026-03-10" in a for a in flags):
+        pass  # version pin recorded by callers; accepted
+    if "-X" in flags and "POST" in flags and path.endswith("/dispatches"):
+        if failures.get("dispatch_http_error"):
+            print("GH: dispatch refused by provider (simulated)", file=sys.stderr)
+            sys.exit(1)
+        body = None
+        if "--input" in flags:
+            body = Path(flags[flags.index("--input") + 1]).read_text(encoding="utf-8")
+        (STORE.parent / "dispatch-log.jsonl").open("a", encoding="utf-8").write(body.strip() + "\n")
+        response = store.get("dispatch_response", "")
+        sys.stdout.write(response)
+        sys.exit(0)
+    if "/commits/" in path:
+        ref = path.rsplit("/", 1)[-1]
+        if ref == store.get("pin_sha"):
+            if jq == ".sha":
+                print(store["pin_sha"])
+                sys.exit(0)
+            print(json.dumps({"sha": store["pin_sha"], "commit": {"message": "writer pin"}}))
+            sys.exit(0)
+        print(f"GH: no commit {ref}", file=sys.stderr)
+        sys.exit(1)
+    if "/contents/" in path:
+        print(json.dumps({"sha": "blob0" * 5, "name": "quarantine-writer.yml"}))
+        sys.exit(0)
+    if "/git/refs/tags/" in path:
+        tag = path.rsplit("/", 1)[-1]
+        if store.get("tag_absent"):
+            print("gh: Could not resolve: " + tag, file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({"object": {"type": "commit", "sha": store.get("tag_commit", "")}}))
+        sys.exit(0)
+    if "/git/ref/tags/" in path:
+        if store.get("tag_absent"):
+            print("gh: Could not resolve: writer-v1", file=sys.stderr)
+            sys.exit(1)
+        if store.get("tag_is_annotated", True):
+            print(json.dumps({"object": {"type": "tag", "sha": "tag" + "9" * 37}}))
+            sys.exit(0)
+        print(json.dumps({"object": {"type": "commit", "sha": store.get("tag_commit", store["pin_sha"])}}))
+        sys.exit(0)
+    if "/git/tags/" in path:
+        if store.get("tag_peel_to_tag"):
+            print(json.dumps({"object": {"type": "tag", "sha": "tag" + "8" * 37}}))
+            sys.exit(0)
+        print(json.dumps({"object": {"type": "commit", "sha": store.get("tag_commit", store["pin_sha"])}}))
+        sys.exit(0)
+    if path.endswith("/jobs") or "/jobs?" in path:
+        print(json.dumps(store["jobs_payload"]))
+        sys.exit(0)
+    if path.endswith("/artifacts") or "/artifacts?" in path:
+        payload = store["artifacts_payload"]
+        if jq:
+            entries = payload.get("artifacts", [])
+            wanted = _jq_group(jq, r'select\(\.name == "\\(.*?)"\)')
+            matches = [e for e in entries if e.get("name") == wanted]
+            print(matches[0]["id"] if matches else "")
+            sys.exit(0)
+        print(json.dumps(payload))
+        sys.exit(0)
+    if "/actions/runs/" in path and path.endswith(str(store.get("run_id", ""))):
+        print(json.dumps(store["run_payload"]))
+        sys.exit(0)
+    if "/actions/runs/" in path and path.endswith(str(store.get("writer_run_id", ""))):
+        print(json.dumps(store["writer_run_payload"]))
+        sys.exit(0)
+    if "/commits/" in path:
+        pass  # handled below
+    if "/workflows/quarantine-writer.yml/runs" in path:
+        counter = STORE.parent / "runs-list-calls"
+        calls = int(counter.read_text() or "0") if counter.exists() else 0
+        counter.write_text(str(calls + 1))
+        transition = store.get("runs_list_transition")
+        if transition and calls < transition["after"]:
+            entries = []
+        else:
+            entries = store["runs_list_payload"]["workflow_runs"]
+        wanted_sha = _jq_group(jq, r'select\(\.head_sha == "\\(.*?)"\)')
+        selected = [e for e in entries if e.get("head_sha") == wanted_sha] if wanted_sha else entries
+        if jq and "length" in jq:
+            print(len(selected))
+            sys.exit(0)
+        if jq and "][0].id" in jq:
+            print(selected[0]["id"] if selected else "")
+            sys.exit(0)
+        print(json.dumps({"workflow_runs": entries, "total_count": len(entries)}))
+        sys.exit(0)
+    print(f"GH MOCK: unhandled api path {path}", file=sys.stderr)
+    sys.exit(64)
+
+if argv[0] == "release":
+    sub = argv[1]
+    if sub == "view":
+        if store.get("release_absent"):
+            print("release not found", file=sys.stderr)
+            sys.exit(1)
+        body = os.environ.get("MOCK_RELEASE_BODY", "")
+        print(json.dumps({"isDraft": False, "isPrerelease": False,
+                          "tagName": os.environ.get("MOCK_RELEASE_TAG", ""),
+                          "body": body}))
+        sys.exit(0)
+    if sub == "create":
+        (STORE.parent / "release-log.jsonl").open("a", encoding="utf-8").write(
+            json.dumps(argv) + "\n")
+        sys.exit(0)
+
+if argv[0] == "run":
+    sub = argv[1]
+    if sub == "watch":
+        if failures.get("watch_failure"):
+            sys.exit(1)
+        sys.exit(0)
+    if sub == "download":
+        name_idx = argv.index("-n")
+        name = argv[name_idx + 1]
+        dest_idx = argv.index("-D")
+        dest = Path(argv[dest_idx + 1])
+        source = os.environ.get("MOCK_RECEIPT_SOURCE", "")
+        if not source or not name.startswith("quarantine-write-receipt-"):
+            print("GH MOCK: artifact not found", file=sys.stderr)
+            sys.exit(1)
+        if failures.get("download_failure"):
+            print("GH MOCK: download failed", file=sys.stderr)
+            sys.exit(1)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "quarantine-write-receipt.json").write_bytes(Path(source).read_bytes())
+        sys.exit(0)
+    if sub == "list":
+        print(json.dumps(store.get("run_list", [])))
+        sys.exit(0)
+
+print(f"GH MOCK: unhandled invocation {argv}", file=sys.stderr)
+sys.exit(64)
+'''
+
+
+def make_provider_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    d = tmp_path_factory.mktemp("provider")
+    shim = d / "mock-gh"
+    shim.write_text(MOCK_GH.lstrip(), encoding="utf-8")
+    shim.chmod(0o755)
+    gh = d / "gh"
+    gh.write_text(MOCK_GH.lstrip(), encoding="utf-8")
+    gh.chmod(0o755)
+    return d
+
+
+def provider_store_path(provider_dir: Path) -> Path:
+    return provider_dir / "store.json"
+
+
+def write_provider(
+    provider_dir: Path,
+    *,
+    run_id: str = REAL_RUN_ID,
+    artifact_id: str = REAL_ARTIFACT_ID,
+    artifact_name: str | None = None,
+    artifact_digest: str = REAL_PROVIDER_ARCHIVE_DIGEST,
+    artifact_expired: bool = False,
+    head_sha: str = REVISION,
+    conclusion: str = "success",
+    event: str = "push",
+    workflow_path: str = ".github/workflows/ci.yml",
+    run_attempt: int = 1,
+    repository: str = CANDIDATE_REPOSITORY,
+    jobs_ok: bool = True,
+    dispatch_response: str = "",
+    runs_list: list[dict] | None = None,
+    writer_run_id: str = "999001",
+    writer_run_attempt: int = 1,
+    watch_failure: bool = False,
+    dispatch_http_error: bool = False,
+    download_failure: bool = False,
+    tag_commit: str | None = None,
+    tag_is_annotated: bool = True,
+    tag_peel_to_tag: bool = False,
+) -> dict:
+    artifact_name = artifact_name or f"image-{REVISION}"
+    jobs_payload = {
+        "jobs": [
+            {"name": name, "conclusion": "success" if jobs_ok else "failure"}
+            for name in ("quality", "test", "exact-wheel", "container", "evidence")
+        ],
+        "total_count": 5,
+    }
+    artifacts_payload = {
+        "artifacts": [
+            {
+                "id": int(artifact_id),
+                "name": artifact_name,
+                "digest": artifact_digest,
+                "expired": artifact_expired,
+                "size_in_bytes": 1024,
+            }
+        ],
+        "total_count": 1,
+    }
+    run_payload = {
+        "id": int(run_id),
+        "head_sha": head_sha,
+        "head_branch": "main",
+        "event": event,
+        "path": workflow_path,
+        "run_attempt": run_attempt,
+        "conclusion": conclusion,
+        "workflow_id": 270090130,
+        "repository": {"full_name": repository},
+    }
+    if runs_list is None:
+        runs_list = [
+            {
+                "id": int(writer_run_id),
+                "head_sha": WRITER_PIN,
+                "event": "workflow_dispatch",
+                "run_attempt": writer_run_attempt,
+                "conclusion": "success",
+            }
+        ]
+    runs_list_payload = {"workflow_runs": runs_list, "total_count": len(runs_list)}
+    writer_run_payload = {
+        "id": int(writer_run_id),
+        "head_sha": WRITER_PIN,
+        "event": "workflow_dispatch",
+        "path": ".github/workflows/quarantine-writer.yml",
+        "run_attempt": writer_run_attempt,
+        "conclusion": "success",
+    }
+    store = {
+        "writer_run_id": writer_run_id,
+        "writer_run_payload": writer_run_payload,
+        "run_id": run_id,
+        "pin_sha": WRITER_PIN,
+        "jobs_payload": jobs_payload,
+        "artifacts_payload": artifacts_payload,
+        "run_payload": run_payload,
+        "runs_list_payload": runs_list_payload,
+        "dispatch_response": dispatch_response,
+        "tag_commit": tag_commit or WRITER_PIN,
+        "tag_is_annotated": tag_is_annotated,
+        "tag_peel_to_tag": tag_peel_to_tag,
+        "force_failures": {
+            "watch_failure": watch_failure,
+            "dispatch_http_error": dispatch_http_error,
+            "download_failure": download_failure,
+        },
+    }
+    path = provider_store_path(provider_dir)
+    path.write_text(json.dumps(store), encoding="utf-8")
+    (provider_dir / "mock-gh.log").write_text("", encoding="utf-8")
+    dispatch_log = provider_dir / "dispatch-log.jsonl"
+    if dispatch_log.exists():
+        dispatch_log.write_text("", encoding="utf-8")
+    return store
+
+
+WRITER_PIN = "081910a6351471eb59b05906738298c22e703e3d"
+WRITER_REF = "writer-v1"
+
+
+# --------------------------------------------------------------------------
+# candidate image artifact (real bytes)
+# --------------------------------------------------------------------------
+
+def _artifact_zip_path(session_dir: Path) -> Path:
+    return session_dir / f"{REAL_ARTIFACT_ID}.zip"
+
+
+@pytest.fixture(scope="session")
+def session_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    d = tmp_path_factory.mktemp("rehearsal")
+    (d / "registries").mkdir()
+    return d
+
+
+CACHE_DIR = Path(os.environ.get("REHEARSAL_CACHE_DIR", "/tmp/opencode/rehearsal-cache"))
+
+
+@pytest.fixture(scope="session")
+def candidate_zip(session_dir: Path) -> Path:
+    """Download the real provider artifact once with the GitHub client."""
+    zip_path = _artifact_zip_path(session_dir)
+    if zip_path.exists() and zip_path.stat().st_size > 1_000_000:
+        return zip_path
+    download_dir = CACHE_DIR / "gh-image"
+    if not (download_dir / "image.tar.gz").exists():
+        download_dir.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            [
+                "gh", "run", "download", REAL_RUN_ID,
+                "-R", CANDIDATE_REPOSITORY,
+                "-n", REAL_ARTIFACT_NAME,
+                "-D", str(download_dir),
+            ],
+            capture_output=True, text=True, timeout=1200,
+        )
+        if result.returncode != 0:
+            pytest.skip(f"real provider artifact unavailable: {result.stderr.strip()[:200]}")
+    archive = download_dir / "image.tar.gz"
+    if not archive.exists():
+        pytest.skip("downloaded artifact lacks image.tar.gz")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as bundle:
+        bundle.write(archive, "image.tar.gz")
+        bundle.writestr("image-metadata.txt", f"revision={REVISION}\n")
+    return zip_path
+
+
+def build_candidate_metadata(candidate_zip: Path) -> dict[str, str]:
+    zip_digest = sha256_file(candidate_zip)
+    import gzip
+    import tarfile
+
+    with gzip.open(candidate_zip, "rb") as compressed:
+        with zipfile.ZipFile(candidate_zip) as bundle:
+            archive_bytes = bundle.read("image.tar.gz")
+    import io
+
+    with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes)) as gz:
+        with tarfile.open(fileobj=gz, mode="r:") as archive:
+            manifest_member = archive.extractfile("manifest.json")
+            assert manifest_member is not None
+            manifest = json.loads(manifest_member.read())
+            config_member = archive.extractfile(manifest[0]["Config"])
+            assert config_member is not None
+            config_digest = "sha256:" + hashlib.sha256(config_member.read()).hexdigest()
+    content_digest = "sha256:" + hashlib.sha256(archive_bytes).hexdigest()
+    return {
+        "zip_digest": zip_digest,
+        "content_digest": content_digest,
+        "config_digest": config_digest,
+    }
+
+
+# --------------------------------------------------------------------------
+# controlled provider HTTP server for the canonical materializer
+# --------------------------------------------------------------------------
+
+def build_candidate_zip(session_dir: Path, candidate_zip: Path, metadata: dict[str, str]) -> tuple[Path, str]:
+    """Synthetic provider artifact: real image bytes + contract-conformant name."""
+    zip_path = session_dir / "provider" / f"image-{REVISION}.zip"
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    if not zip_path.exists():
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as bundle:
+            with zipfile.ZipFile(candidate_zip) as source:
+                bundle.writestr("image.tar.gz", source.read("image.tar.gz"))
+            bundle.writestr("image-metadata.txt", f"revision={REVISION}\n")
+    return zip_path, sha256_file(zip_path)
+
+
+class MaterializerProvider:
+    """Serves the canonical materializer the controlled provider responses."""
+
+    def __init__(self, base_dir: Path, artifacts_payload: dict, zip_path: Path, artifact_id: str):
+        import http.server
+        import threading
+
+        self.zip_path = zip_path
+        self.artifact_id = artifact_id
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if "/artifacts?per_page" in self.path:
+                    body = json.dumps(artifacts_payload).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if f"/actions/artifacts/{artifact_id}/zip" in self.path:
+                    payload = zip_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_error(404)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def root(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def materializer_loader(target: Path) -> None:
+    """Stand-in for the ai-skills checkout that loads the CANONICAL module and
+    points it at the rehearsal provider. No behavior is reimplemented."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "import os, sys\n"
+        "sys.path.insert(0, os.environ['REHEARSAL_STANDARDS_SRC'])\n"
+        "import materialize_exact_artifacts as canonical\n"
+        "canonical.API_ROOT = os.environ['REHEARSAL_API_ROOT']\n"
+        "raise SystemExit(canonical.main())\n",
+        encoding="utf-8",
+    )
+
+
+# --------------------------------------------------------------------------
+# disposable registries
+# --------------------------------------------------------------------------
+
+INSECURE_CONF = Path.home() / ".config/containers/registries.conf.d/rehearsal-disposable.conf"
+
+
+def _allow_insecure_disposable_registries() -> None:
+    """Local-only container config: treat the disposable registries as HTTP.
+
+    Production skopeo targets ghcr.io over HTTPS and never sees this file.
+    """
+    INSECURE_CONF.parent.mkdir(parents=True, exist_ok=True)
+    INSECURE_CONF.write_text(
+        "[[registry]]\n"
+        f'location = "127.0.0.1:{REGISTRY_A_PORT}"\n'
+        "insecure = true\n"
+        "[[registry]]\n"
+        f'location = "127.0.0.1:{REGISTRY_B_PORT}"\n'
+        "insecure = true\n",
+        encoding="utf-8",
+    )
+
+
+def _wait_registry(port: int) -> None:
+    import urllib.error
+    import urllib.request
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v2/", timeout=2) as response:
+                if response.status == 200:
+                    return
+        except urllib.error.HTTPError as error:
+            if error.code == 401:
+                return
+            time.sleep(0.5)
+        except Exception:
+            time.sleep(0.5)
+    raise RuntimeError(f"registry on port {port} did not become ready")
+
+
+@pytest.fixture(scope="session")
+def quarantine_registry(session_dir: Path) -> dict:
+    """Disposable quarantine-like registry with htpasswd authentication."""
+    name = "rehearsal-registry-a"
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    auth_dir = session_dir / "registries" / "a-auth"
+    auth_dir.mkdir(parents=True, exist_ok=True)
+    htpasswd = auth_dir / "htpasswd"
+    try:
+        import bcrypt
+    except ImportError:
+        pytest.skip("python bcrypt is required to generate the registry htpasswd")
+    hashed = bcrypt.hashpw(REGISTRY_PASSWORD.encode(), bcrypt.gensalt()).decode()
+    htpasswd.write_text(f"{REGISTRY_USER}:{hashed}\n", encoding="utf-8")
+    run = subprocess.run(
+        ["docker", "run", "-d", "--name", name, "-p", f"{REGISTRY_A_PORT}:5000",
+         "-v", f"{htpasswd}:/auth/htpasswd:Z",
+         "-e", "REGISTRY_AUTH=htpasswd",
+         "-e", "REGISTRY_AUTH_HTPASSWD_REALM=rehearsal",
+         "-e", "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd",
+         "registry:2"],
+        capture_output=True, text=True, timeout=300,
+    )
+    if run.returncode != 0:
+        pytest.skip(f"cannot start disposable registry: {run.stderr.strip()[:200]}")
+    _allow_insecure_disposable_registries()
+    _wait_registry(REGISTRY_A_PORT)
+    yield {"name": name, "registry": REGISTRY_A, "repository": QUARANTINE_REPOSITORY,
+           "username": REGISTRY_USER, "password": REGISTRY_PASSWORD}
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    INSECURE_CONF.unlink(missing_ok=True)
+
+
+@pytest.fixture(scope="session")
+def promotion_registry(session_dir: Path) -> dict:
+    """Disposable production-like registry (anonymous) for the promotion."""
+    name = "rehearsal-registry-b"
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    run = subprocess.run(
+        ["docker", "run", "-d", "--name", name, "-p", f"{REGISTRY_B_PORT}:5000", "registry:2"],
+        capture_output=True, text=True, timeout=300,
+    )
+    if run.returncode != 0:
+        pytest.skip(f"cannot start disposable promotion registry: {run.stderr.strip()[:200]}")
+    _allow_insecure_disposable_registries()
+    _wait_registry(REGISTRY_B_PORT)
+    yield {"name": name, "registry": REGISTRY_B}
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    INSECURE_CONF.unlink(missing_ok=True)
+
+
+def registry_catalog_digest(registry: str, repository: str, tag: str) -> str | None:
+    result = docker("buildx", "imagetools", "inspect", f"{registry}/{repository}:{tag}",
+                    "--format", "{{.Manifest.Digest}}", check=False)
+    return result.stdout.strip() or None
+
+
+def docker_login(registry: str, username: str, password: str) -> None:
+    proc = subprocess.run(
+        ["docker", "login", registry, "-u", username, "--password-stdin"],
+        input=password, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def docker_logout(registry: str) -> None:
+    subprocess.run(["docker", "logout", registry], capture_output=True, text=True, timeout=60)
+
+
+@pytest.fixture(scope="session")
+def candidate_metadata(candidate_zip: Path) -> dict[str, str]:
+    return build_candidate_metadata(candidate_zip)

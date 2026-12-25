@@ -22,10 +22,11 @@ on:
         description: "quarantine repository namespace (must satisfy the isolation contract)"
         required: true
 
+# Least privilege at workflow level: ungated jobs can only inherit read.
+# The single privileged job declares packages: write explicitly at job level
+# and is gated by the quarantine-writer environment.
 permissions:
   contents: read
-  packages: write
-  actions: read
 
 concurrency:
   group: quarantine-write-${{ inputs.revision }}
@@ -36,6 +37,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: quarantine-writer
+    permissions:
+      contents: read
+      packages: write
+      actions: read
     steps:
       # Dispatch inputs are claims from another repository. The isolation
       # contract mirrors the publisher's own guard: on ghcr.io the quarantine
