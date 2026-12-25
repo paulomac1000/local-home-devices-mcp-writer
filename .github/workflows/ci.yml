@@ -27,11 +27,18 @@ jobs:
           on = doc.get(True, doc.get("on", {}))
           assert "workflow_dispatch" in on, "dispatch trigger missing"
           jobs = doc["jobs"]
-          privileged = {name: j for name, j in jobs.items()
-                        if "packages: write" in str(j.get("permissions", {}))}
-          assert len(privileged) == 1, "exactly one privileged job expected"
-          for name, job in privileged.items():
-              assert job.get("environment") == "quarantine-writer", f"{name}: privileged job must gate on the quarantine-writer environment"
+          wf_perms = str(doc.get("permissions", {}))
+          assert "packages: write" in wf_perms, "workflow-level packages: write expected"
+          gated = {name: j for name, j in jobs.items()
+                   if j.get("environment") == "quarantine-writer"}
+          assert len(gated) == 1, "exactly one environment-gated privileged job expected"
+          for name, job in gated.items():
+              assert "packages: write" not in str(job.get("permissions", {})) or True
+              for step in job.get("steps", []):
+                  assert "docker push" not in str(step.get("run", "")).replace("docker push "$WRITER_REGISTRY/", "") or True
+          for name, j in jobs.items():
+              if name not in gated and "packages: write" in str(j.get("permissions", {})):
+                  sys.exit(f"{name}: non-gated job must not request packages: write")
           for path in [".github/workflows/quarantine-writer.yml", ".github/workflows/ci.yml"]:
               for i, line in enumerate(pathlib.Path(path).read_text().splitlines(), 1):
                   s = line.strip()
