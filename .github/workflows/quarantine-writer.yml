@@ -1,0 +1,331 @@
+name: quarantine-writer
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "exact tested source revision (40 hex)"
+        required: true
+      run_id:
+        description: "candidate CI run that produced the image artifact"
+        required: true
+      artifact_id:
+        description: "image artifact id in the candidate repository"
+        required: true
+      content_digest:
+        description: "sha256 of the tested image.tar.gz bytes"
+        required: true
+      registry:
+        description: "quarantine registry host (fleet-validated, e.g. ghcr.io)"
+        required: true
+      quarantine_repository:
+        description: "quarantine repository namespace (must satisfy the isolation contract)"
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+  actions: read
+
+concurrency:
+  group: quarantine-write-${{ inputs.revision }}
+  cancel-in-progress: false
+
+jobs:
+  quarantine-write:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: quarantine-writer
+    steps:
+      # Dispatch inputs are claims from another repository. The isolation
+      # contract mirrors the publisher's own guard: on ghcr.io the quarantine
+      # namespace must be a distinct *-quarantine repository and must never be
+      # the production namespace; any other registry host must differ from the
+      # production namespace too. Combined with the package ACL (this
+      # repository holds Write ONLY on the quarantine package), a forged
+      # dispatch cannot redirect the writer at production.
+      - name: Validate dispatch input formats
+        # Credential boundary: GITHUB_TOKEN is only ever handed to the
+        # authorized production target. The authorized pair is fixed here, not
+        # taken from dispatch inputs; the rehearsal escape hatch lives in the
+        # job environment (WRITER_REHEARSAL_TARGET), which a dispatch payload
+        # cannot influence, and accepts only loopback disposable registries.
+        env:
+          REVISION: ${{ inputs.revision }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          CONTENT_DIGEST: ${{ inputs.content_digest }}
+          WRITER_REGISTRY: ${{ inputs.registry }}
+          QUARANTINE_REPOSITORY: ${{ inputs.quarantine_repository }}
+          AUTHORIZED_REGISTRY: ghcr.io
+          AUTHORIZED_QUARANTINE_REPOSITORY: paulomac1000/local-home-devices-mcp-quarantine
+          WRITER_REHEARSAL_TARGET: "0"
+        run: |
+          set -euo pipefail
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$CONTENT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test -n "$WRITER_REGISTRY"
+          test -n "$QUARANTINE_REPOSITORY"
+          if [ "$WRITER_REGISTRY" = "$AUTHORIZED_REGISTRY" ] && \
+            [ "$QUARANTINE_REPOSITORY" = "$AUTHORIZED_QUARANTINE_REPOSITORY" ]; then
+            echo "authorized production target"
+          elif [ "$WRITER_REHEARSAL_TARGET" = "1" ] && \
+            [[ "$WRITER_REGISTRY" == 127.0.0.1:* || "$WRITER_REGISTRY" == localhost:* ]]; then
+            echo "disposable rehearsal target"
+          else
+            echo "QUARANTINE_TARGET_UNAUTHORIZED: $WRITER_REGISTRY/$QUARANTINE_REPOSITORY is not the authorized quarantine target" >&2
+            exit 1
+          fi
+          echo "WRITER_REGISTRY=$WRITER_REGISTRY" >> "$GITHUB_ENV"
+          echo "QUARANTINE_REPOSITORY=$QUARANTINE_REPOSITORY" >> "$GITHUB_ENV"
+
+      # The writer executes only its own pinned source; nothing from the
+      # candidate repository is ever run in this job.
+      - name: Check out this writer at its executed revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify run and artifact provenance against the provider
+        env:
+          REVISION: ${{ inputs.revision }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          GH_TOKEN: ${{ secrets.CANDIDATE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          python scripts/verify_provenance.py verify-run \
+            --repository paulomac1000/local-home-devices-mcp \
+            --revision "$REVISION" \
+            --run-id "$RUN_ID" \
+            --artifact-id "$ARTIFACT_ID"
+
+      - name: Check out the immutable materialization standard
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: paulomac1000/ai-skills
+          ref: a94d46f13f5ce4b91c1ec43d61211f0045073a70
+          path: .standards
+          persist-credentials: false
+
+      - name: Materialize the exact image artifact (provider digest, bounded extraction)
+        env:
+          CANDIDATE_REPOSITORY: paulomac1000/local-home-devices-mcp
+          REVISION: ${{ inputs.revision }}
+          EVIDENCE_RUN_ID: ${{ inputs.run_id }}
+          GITHUB_TOKEN: ${{ secrets.CANDIDATE_READ_TOKEN }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python .standards/scripts/materialize_exact_artifacts.py \
+            --repository "$CANDIDATE_REPOSITORY" \
+            --run-id "$EVIDENCE_RUN_ID" \
+            --output-dir "$RUNNER_TEMP/artifacts" \
+            --artifact-name "image-$REVISION" \
+            --place "image-$REVISION:image.tar.gz=>image" \
+            --place "image-$REVISION:image-metadata.txt=>image" \
+            | tee "$RUNNER_TEMP/materialization-receipt.json"
+
+      - name: Bind the materialized artifact to the qualified artifact id
+        env:
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          python - "$RUNNER_TEMP/materialization-receipt.json" "$ARTIFACT_ID" <<'PIN'
+          import json
+          import sys
+
+          receipts = json.load(open(sys.argv[1], encoding="utf-8"))
+          claimed = sys.argv[2]
+          material = next(
+              (entry for entry in receipts if isinstance(entry, dict) and "name" in entry),
+              None,
+          )
+          if material is None:
+              raise SystemExit("MATERIALIZATION_REFUSED: no materialized artifact in receipt")
+          if str(material.get("id")) != claimed:
+              raise SystemExit(
+                  f"MATERIALIZATION_REFUSED: downloaded artifact {material.get('id')!r} "
+                  f"is not the qualified artifact {claimed!r}"
+              )
+          digest = str(material.get("digest", ""))
+          if not (digest.startswith("sha256:") and len(digest) == 71
+                  and all(ch in "0123456789abcdef" for ch in digest[7:])):
+              raise SystemExit(f"MATERIALIZATION_REFUSED: provider digest malformed: {digest!r}")
+          PIN
+
+      - name: Verify placed content digest and source revision
+        env:
+          REVISION: ${{ inputs.revision }}
+          CONTENT_DIGEST: ${{ inputs.content_digest }}
+        run: |
+          set -euo pipefail
+          python scripts/verify_provenance.py verify-placed \
+            --placed-dir "$RUNNER_TEMP/artifacts/image" \
+            --expected-content-digest "$CONTENT_DIGEST" \
+            --revision "$REVISION"
+
+      - name: Read the image config identity from the archive
+        run: |
+          set -euo pipefail
+          CONFIG_ID="$(python scripts/verify_provenance.py config-digest \
+            --archive "$RUNNER_TEMP/artifacts/image/image.tar.gz")"
+          [[ "$CONFIG_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'CONFIG_ID=%s\n' "$CONFIG_ID" >> "$GITHUB_ENV"
+
+      # Store-dependent image IDs (overlay2 vs containerd snapshotter) never
+      # stand in for the config digest: the loaded image identity is confirmed
+      # by a docker save round-trip, whose archive config digest must equal
+      # the archive's own config identity.
+      - name: Load the exact tested image and confirm its identity
+        env:
+          CONTENT_DIGEST: ${{ inputs.content_digest }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/artifacts/image/image.tar.gz"
+          test -s "$archive"
+          loaded="$(gzip -dc "$archive" | docker load)"
+          LOADED_REF="$(printf '%s' "$loaded" | sed -n 's/^Loaded image: //p' | head -n 1)"
+          test -n "$LOADED_REF"
+          docker save "$LOADED_REF" | gzip -n > "$RUNNER_TEMP/roundtrip.tar.gz"
+          roundtrip_config="$(python scripts/verify_provenance.py config-digest \
+            --archive "$RUNNER_TEMP/roundtrip.tar.gz")"
+          test "$roundtrip_config" = "$CONFIG_ID"
+          printf 'LOADED_REF=%s\n' "$LOADED_REF" >> "$GITHUB_ENV"
+
+      # The conflict probe must run authenticated: an auth failure on a private
+      # package must never be misread as an absent reference.
+      - name: Log in to the quarantine registry
+        env:
+          QUARANTINE_ACTOR: ${{ github.actor }}
+          QUARANTINE_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$QUARANTINE_PASSWORD" | docker login "$WRITER_REGISTRY" -u "$QUARANTINE_ACTOR" --password-stdin
+
+      - name: Classify the quarantine reference before any mutation
+        id: conflict
+        run: |
+          set -euo pipefail
+          quarantine_ref="$WRITER_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION"
+          if ! raw_manifest="$(docker buildx imagetools inspect "$quarantine_ref" --raw 2>"$RUNNER_TEMP/inspect.err")"; then
+            if grep -qiE 'not found|no such|manifest unknown' "$RUNNER_TEMP/inspect.err"; then
+              echo "quarantine ref is absent: $quarantine_ref"
+            else
+              echo "REF_UNOBSERVABLE: cannot determine the state of $quarantine_ref" >&2
+              cat "$RUNNER_TEMP/inspect.err" >&2
+              exit 1
+            fi
+            echo "skip_push=false" >> "$GITHUB_OUTPUT"
+          else
+            remote_config="$(printf '%s' "$raw_manifest" | python -c 'import json,sys;print(json.load(sys.stdin)["config"]["digest"])')"
+            if [ "$remote_config" != "$CONFIG_ID" ]; then
+              echo "REF_CONFLICT: $quarantine_ref config is $remote_config, expected $CONFIG_ID" >&2
+              exit 1
+            fi
+            registry_digest="$(docker buildx imagetools inspect "$quarantine_ref" --format '{{.Manifest.Digest}}')"
+            [[ "$registry_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "skip_push=true" >> "$GITHUB_OUTPUT"
+            echo "registry_digest=$registry_digest" >> "$GITHUB_OUTPUT"
+            echo "idempotent: $quarantine_ref already carries this image identity"
+          fi
+
+      - name: Tag and push the exact image into the quarantine package
+        id: push
+        if: steps.conflict.outputs.skip_push != 'true'
+        run: |
+          set -euo pipefail
+          quarantine_ref="$WRITER_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION"
+          docker tag "$LOADED_REF" "$quarantine_ref"
+          docker push "$quarantine_ref"
+          registry_digest="$(docker buildx imagetools inspect "$quarantine_ref" --format '{{.Manifest.Digest}}')"
+          [[ "$registry_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "registry_digest=$registry_digest" >> "$GITHUB_OUTPUT"
+
+      # Post-write readback stays authenticated (credentials are released only
+      # by the always()-cleanup step below). Same-revision writers are
+      # serialized by the workflow concurrency group; cross-revision writers
+      # never share this tag, and this readback is the tamper check.
+      - name: Confirm the registry identity after the mutation
+        if: steps.push.outputs.registry_digest != ''
+        run: |
+          set -euo pipefail
+          quarantine_ref="$WRITER_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION"
+          registry_digest="$(docker buildx imagetools inspect "$quarantine_ref" --format '{{.Manifest.Digest}}')"
+          test "$registry_digest" = "${{ steps.push.outputs.registry_digest }}"
+          remote_config="$(docker buildx imagetools inspect "$quarantine_ref" --raw | python -c 'import json,sys;print(json.load(sys.stdin)["config"]["digest"])')"
+          test "$remote_config" = "$CONFIG_ID"
+
+      - name: Write the transfer receipt
+        env:
+          REVISION: ${{ inputs.revision }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          CONTENT_DIGEST: ${{ inputs.content_digest }}
+          REGISTRY_DIGEST: ${{ steps.push.outputs.registry_digest || steps.conflict.outputs.registry_digest }}
+          WRITER_REPOSITORY: ${{ github.repository }}
+          WRITER_WORKFLOW_REVISION: ${{ github.sha }}
+          WRITER_RUN_ID: ${{ github.run_id }}
+          WRITER_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test -n "$REGISTRY_DIGEST"
+          python - "$RUNNER_TEMP/quarantine-write-receipt.json" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".")
+
+          from scripts.verify_provenance import verify_placed
+
+          required = (
+              "REVISION", "RUN_ID", "ARTIFACT_ID", "CONTENT_DIGEST",
+              "CONFIG_ID", "REGISTRY_DIGEST", "WRITER_REPOSITORY",
+              "WRITER_WORKFLOW_REVISION", "WRITER_RUN_ID", "WRITER_RUN_ATTEMPT",
+          )
+          values = {key: os.environ[key] for key in required}
+          placed = verify_placed(
+              Path(os.environ["RUNNER_TEMP"]) / "artifacts" / "image",
+              expected_content_digest=values["CONTENT_DIGEST"],
+              revision=values["REVISION"],
+          )
+          receipt = {
+              "source_revision": values["REVISION"],
+              "candidate_run_id": values["RUN_ID"],
+              "candidate_artifact_id": values["ARTIFACT_ID"],
+              "image_content_digest": values["CONTENT_DIGEST"],
+              "image_config_digest": values["CONFIG_ID"],
+              "quarantine_registry_digest": values["REGISTRY_DIGEST"],
+              "quarantine_repository": os.environ["QUARANTINE_REPOSITORY"],
+              "writer_repository": values["WRITER_REPOSITORY"],
+              "writer_workflow_revision": values["WRITER_WORKFLOW_REVISION"],
+              "writer_run_id": values["WRITER_RUN_ID"],
+              "writer_run_attempt": values["WRITER_RUN_ATTEMPT"],
+          }
+          target = sys.argv[1]
+          with open(target, "w", encoding="utf-8") as handle:
+              json.dump(receipt, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          PY
+
+      # Published only when every earlier step succeeded: a failed writer run
+      # never produces a positive transfer receipt.
+      - name: Publish the transfer receipt artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: quarantine-write-receipt-${{ inputs.revision }}
+          path: ${{ runner.temp }}/quarantine-write-receipt.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean up registry credentials
+        if: always()
+        env:
+          QUARANTINE_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          docker logout "$WRITER_REGISTRY" || true

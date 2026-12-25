@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (same pin as the release publisher)
+      - name: Writer workflow contract checks (stdlib only)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys, yaml
+          wf_path = pathlib.Path(".github/workflows/quarantine-writer.yml")
+          doc = yaml.safe_load(wf_path.read_text())
+          on = doc.get(True, doc.get("on", {}))
+          assert "workflow_dispatch" in on, "dispatch trigger missing"
+          jobs = doc["jobs"]
+          privileged = {name: j for name, j in jobs.items()
+                        if "packages: write" in str(j.get("permissions", {}))}
+          assert len(privileged) == 1, "exactly one privileged job expected"
+          for name, job in privileged.items():
+              assert job.get("environment") == "quarantine-writer", f"{name}: privileged job must gate on the quarantine-writer environment"
+          for path in [".github/workflows/quarantine-writer.yml", ".github/workflows/ci.yml"]:
+              for i, line in enumerate(pathlib.Path(path).read_text().splitlines(), 1):
+                  s = line.strip()
+                  if s.startswith("uses:") and ("@main" in s or s.count("@") == 0):
+                      sys.exit(f"{path}:{i}: unpinned action reference: {s}")
+          print("writer workflow contract OK")
+          PY
+      - name: Materializer glue compiles
+        run: python3 -m py_compile scripts/verify_provenance.py
