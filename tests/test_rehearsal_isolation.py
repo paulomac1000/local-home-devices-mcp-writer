@@ -107,23 +107,22 @@ class TestRegistryIsolation:
             capture_output=True, text=True, timeout=300,
         )
         assert run.returncode == 0
-        dropin: Path | None = None
+        monkeypatch.setattr(
+            rehearsal_support, "_wait_registry",
+            lambda _: (_ for _ in ()).throw(RuntimeError("readiness timeout")),
+        )
+        generator = rehearsal_support.promotion_registry.__wrapped__(
+            session_suffix, Path("/tmp/rehearsal-isolation-session")
+        )
         try:
-            monkeypatch.setattr(
-                rehearsal_support, "_wait_registry",
-                lambda _: (_ for _ in ()).throw(RuntimeError("readiness timeout")),
-            )
-            generator = rehearsal_support.promotion_registry.__wrapped__(
-                session_suffix, Path("/tmp/rehearsal-isolation-session")
-            )
-            # the fixture must run its own docker run; instead of letting it
-            # start a second container, simulate the post-start failure on the
-            # already-running one by forcing readiness to fail inside the
-            # generator: consume it and expect the RuntimeError.
             with pytest.raises(RuntimeError, match="readiness timeout"):
                 next(generator)
         finally:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            # closing the suspended generator runs its finally immediately:
+            # the container is removed and the session drop-in is deleted,
+            # nothing leaks into later sessions of the same pytest run
+            generator.close()
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         # the generator started its own container with a distinct suffix-based
         # name; both must be gone
         leftovers = subprocess.run(
