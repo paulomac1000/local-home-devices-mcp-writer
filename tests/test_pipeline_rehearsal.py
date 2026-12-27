@@ -265,7 +265,10 @@ def test_full_positive_path_rehearsal(
     )
 
     # (2) dispatch input validation
-    inputs = base_inputs(synth["content_digest"])
+    inputs = {**base_inputs(synth["content_digest"]),
+              "WRITER_REGISTRY": quarantine_registry["registry"],
+              "QUARANTINE_ACTOR": quarantine_registry["username"],
+              "QUARANTINE_PASSWORD": quarantine_registry["password"]}
     result = job.run(step_script(wf, WRITER_JOB, "Validate dispatch input formats"),
                      {**inputs, **rehearsal_flag})
     assert result.ok, result.proc.stderr
