@@ -236,8 +236,7 @@ def test_full_positive_path_rehearsal(
 ) -> None:
     wf = writer_workflow()
     job = JobRunner(writer_workdir, path_prepend=[provider_dir], cwd=REPO_ROOT)
-    rehearsal_flag = {"WRITER_REHEARSAL_TARGET": "1",
-                      "CONTAINERS_REGISTRIES_CONF": str(quarantine_registry["registry_conf"])}
+    rehearsal_flag = {"WRITER_REHEARSAL_TARGET": "1"}
 
     # (1) exact source identity of the writer under test: the provisioned
     # revision must be the checkout HEAD, the tree pristine and the executed
@@ -271,7 +270,10 @@ def test_full_positive_path_rehearsal(
     inputs = {**base_inputs(synth["content_digest"]),
               "WRITER_REGISTRY": quarantine_registry["registry"],
               "QUARANTINE_ACTOR": quarantine_registry["username"],
-              "QUARANTINE_PASSWORD": quarantine_registry["password"]}
+              "QUARANTINE_PASSWORD": quarantine_registry["password"],
+              # session-scoped insecure-registry configuration for every step
+              # that drives a containers-image tool (skopeo promotion)
+              "CONTAINERS_REGISTRIES_CONF": str(quarantine_registry["registry_conf"])}
     result = job.run(step_script(wf, WRITER_JOB, "Validate dispatch input formats"),
                      {**inputs, **rehearsal_flag})
     assert result.ok, result.proc.stderr
