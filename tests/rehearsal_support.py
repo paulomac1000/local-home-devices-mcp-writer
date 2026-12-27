@@ -752,22 +752,34 @@ def materializer_loader(target: Path) -> None:
 # disposable registries
 # --------------------------------------------------------------------------
 
-def _session_registry_conf(session_dir: Path, ports: list[int]) -> Path:
-    """Session-scoped insecure-registry configuration.
+def _install_session_dropin(session_suffix: str, ports: list[int], _attempts: int = 0) -> Path:
+    """Install this session's insecure-registry drop-in and return its path.
 
-    Lives beside the session directory (never in the user's home), is passed
-    to containers-image tools through CONTAINERS_REGISTRIES_CONF, and is
-    removed with the session. The user's global registry configuration is
-    never read, written or deleted.
+    containers-image tools on this host read the standard conf.d directory and
+    ignore the environment overrides, so the harness installs a UNIQUELY named
+    drop-in (``zz-rehearsal-<suffix>.conf``, sorted last) into the user's
+    conf.d directory. The installation never touches any other file: if a file
+    with the session's name already exists, the setup refuses instead of
+    overwriting it, and teardown removes exactly the file this session created.
     """
-    conf = session_dir / "containers" / "registries.conf.d" / "rehearsal-disposable.conf"
-    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    conf = conf_dir / f"zz-rehearsal-{session_suffix}.conf"
+    if conf.exists():
+        raise RuntimeError(
+            f"refusing to overwrite an existing registry drop-in: {conf}"
+        )
     entries = "".join(
         f'[[registry]]\nlocation = "127.0.0.1:{port}"\ninsecure = true\n'
         for port in ports
     )
     conf.write_text(entries, encoding="utf-8")
     return conf
+
+
+def _remove_session_dropin(conf: Path | None) -> None:
+    if conf is not None and conf.exists():
+        conf.unlink()
 
 
 def _free_loopback_port() -> int:
@@ -852,15 +864,17 @@ def quarantine_registry(session_suffix: str, session_dir: Path) -> dict:
     )
     if run.returncode != 0:
         pytest.skip(f"cannot start disposable registry: {run.stderr.strip()[:200]}")
+    dropin: Path | None = None
     try:
-        conf = _session_registry_conf(session_dir, [port])
+        dropin = _install_session_dropin(session_suffix, [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}",
                "repository": QUARANTINE_REPOSITORY,
                "username": REGISTRY_USER, "password": REGISTRY_PASSWORD,
-               "registry_conf": conf}
+               "registry_dropin": dropin}
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+        _remove_session_dropin(dropin)
 
 
 @pytest.fixture(scope="session")
@@ -875,12 +889,14 @@ def promotion_registry(session_suffix: str, session_dir: Path) -> dict:
     )
     if run.returncode != 0:
         pytest.skip(f"cannot start disposable promotion registry: {run.stderr.strip()[:200]}")
+    dropin: Path | None = None
     try:
-        conf = _session_registry_conf(session_dir, [port])
+        dropin = _install_session_dropin(session_suffix, [port])
         _wait_registry(port)
-        yield {"name": name, "registry": f"127.0.0.1:{port}", "registry_conf": conf}
+        yield {"name": name, "registry": f"127.0.0.1:{port}", "registry_dropin": dropin}
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+        _remove_session_dropin(dropin)
 
 
 def registry_catalog_digest(registry: str, repository: str, tag: str) -> str | None:

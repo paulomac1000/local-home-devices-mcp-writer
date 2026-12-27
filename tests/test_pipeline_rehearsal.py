@@ -273,7 +273,7 @@ def test_full_positive_path_rehearsal(
               "QUARANTINE_PASSWORD": quarantine_registry["password"],
               # session-scoped insecure-registry configuration for every step
               # that drives a containers-image tool (skopeo promotion)
-              "CONTAINERS_REGISTRIES_CONF": str(quarantine_registry["registry_conf"])}
+              "CONTAINERS_REGISTRIES_CONF": str(quarantine_registry["registry_dropin"])}
     result = job.run(step_script(wf, WRITER_JOB, "Validate dispatch input formats"),
                      {**inputs, **rehearsal_flag})
     assert result.ok, result.proc.stderr
