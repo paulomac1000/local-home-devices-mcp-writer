@@ -261,6 +261,8 @@ def test_full_positive_path_rehearsal(
         f"revision {WRITER_PIN[:12]}; run the rehearsal from an exact "
         "detached checkout of the qualified writer"
     )
+    pristine = subprocess.run(["git", "status", "--porcelain"],
+                              cwd=REPO_ROOT, capture_output=True, text=True)
     assert pristine.returncode == 0, pristine.stderr
     assert not pristine.stdout.strip(), (
         "writer checkout is dirty; a qualified rehearsal requires pristine "
