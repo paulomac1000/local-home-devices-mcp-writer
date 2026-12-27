@@ -764,13 +764,21 @@ def _register_session_ports(state: dict, ports: list[int]) -> Path:
     conf_dir.mkdir(parents=True, exist_ok=True)
     state["ports"] = sorted(set(state.get("ports", [])) | set(ports))
     conf = conf_dir / f"zz-rehearsal-{state['suffix']}.conf"
-    if conf.exists() and conf not in (state.get("path"),):
-        raise RuntimeError(f"refusing to overwrite an existing drop-in: {conf}")
     entries = "".join(
         f'[[registry]]\nlocation = "127.0.0.1:{port}"\ninsecure = true\n'
         for port in state["ports"]
     )
+    if conf.exists():
+        # ownership is proven by content, not by path identity: only a file
+        # whose bytes are exactly this session's last-written policy may be
+        # rewritten; anything else (a foreign file, a truncated file) refuses
+        existing = conf.read_text(encoding="utf-8", errors="replace")
+        if existing != state.get("content"):
+            raise RuntimeError(
+                f"refusing to overwrite an existing drop-in: {conf}"
+            )
     conf.write_text(entries, encoding="utf-8")
+    state["content"] = entries
     state["path"] = conf
     return conf
 

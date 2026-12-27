@@ -85,6 +85,9 @@ class TestRegistryIsolation:
                 raise AssertionError("setup must refuse a pre-existing foreign file")
             except RuntimeError:
                 pass
+            assert pre_existing.read_text() == "# someone else's file\n", (
+                "the foreign file content must stay untouched"
+            )
             assert self._digest(user_file) == before
         finally:
             rehearsal_support._remove_session_dropin(harness_file)
