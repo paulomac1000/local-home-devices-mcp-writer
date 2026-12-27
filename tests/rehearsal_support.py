@@ -896,6 +896,7 @@ def quarantine_registry(session_dropin_state: dict, session_dir: Path) -> dict:
     try, resource cleanup runs in finally, so a readiness timeout cannot
     leak the container or the configuration.
     """
+    session_suffix = session_dropin_state["suffix"]
     name = f"rehearsal-registry-a-{session_suffix}"
     port = _free_loopback_port()
     auth_dir = session_dir / "registries" / "a-auth"
@@ -933,6 +934,7 @@ def quarantine_registry(session_dropin_state: dict, session_dir: Path) -> dict:
 @pytest.fixture(scope="session")
 def promotion_registry(session_dropin_state: dict, session_dir: Path) -> dict:
     """Disposable production-like registry (anonymous) for the promotion."""
+    session_suffix = session_dropin_state["suffix"]
     name = f"rehearsal-registry-b-{session_suffix}"
     port = _free_loopback_port()
     run = subprocess.run(
