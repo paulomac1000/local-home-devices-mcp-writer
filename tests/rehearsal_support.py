@@ -902,7 +902,7 @@ def quarantine_registry(session_dropin_state: dict, session_dir: Path) -> dict:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
         pytest.skip(f"cannot start disposable registry: {run.stderr.strip()[:200]}")
     try:
-        dropin = _register_session_dropin(session_dropin_state['suffix'], [port])
+        dropin = _register_session_ports(session_dropin_state, [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}",
                "repository": QUARANTINE_REPOSITORY,
@@ -927,7 +927,7 @@ def promotion_registry(session_dropin_state: dict, session_dir: Path) -> dict:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
         pytest.skip(f"cannot start disposable promotion registry: {run.stderr.strip()[:200]}")
     try:
-        dropin = _register_session_dropin(session_dropin_state['suffix'], [port])
+        dropin = _register_session_ports(session_dropin_state, [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}", "registry_dropin": dropin}
     finally:
