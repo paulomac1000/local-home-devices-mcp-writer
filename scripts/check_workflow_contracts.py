@@ -45,8 +45,7 @@ class ContractError(SystemExit):
 
 
 def fail(location: str, message: str) -> "ContractError":
-    print(f"CONTRACT VIOLATION [{location}]: {message}", file=sys.stderr)
-    return ContractError(1)
+    return ContractError(f"CONTRACT VIOLATION [{location}]: {message}")
 
 
 def _scope(decl) -> dict | str:
@@ -106,6 +105,17 @@ def normalize_triggers(decl):
     raise ValueError(f"invalid trigger declaration: {decl!r}")
 
 
+def environment_name(job: dict) -> str | None:
+    """Return the environment name from either string or mapping form."""
+    env = job.get("environment")
+    if isinstance(env, str):
+        return env
+    if isinstance(env, dict):
+        name = env.get("name")
+        return name if isinstance(name, str) else None
+    return None
+
+
 def check_workflow(path: Path) -> list:
     """Return the list of privileged (packages: write) job names or raise."""
     doc = yaml.safe_load(path.read_text())
@@ -129,7 +139,7 @@ def check_workflow(path: Path) -> list:
                             "(it would leak to any ungated job through inheritance)")
     privileged_jobs = [
         name for name, job in (doc.get("jobs") or {}).items()
-        if job.get("environment") == PRIVILEGED_ENV
+        if environment_name(job) == PRIVILEGED_ENV
     ]
     if privileged_jobs and "workflow_dispatch" not in triggers:
         raise fail(location,
@@ -146,7 +156,7 @@ def check_workflow(path: Path) -> list:
                 scope = {}
             else:
                 raise fail(f"{location}#{job_name}", "invalid permissions configuration")
-        gated = job.get("environment") == PRIVILEGED_ENV
+        gated = environment_name(job) == PRIVILEGED_ENV
         if scope.get("packages") == "write":
             if not gated:
                 raise fail(f"{location}#{job_name}",

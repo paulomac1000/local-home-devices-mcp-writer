@@ -25,7 +25,6 @@ import yaml
 from rehearsal_support import (
     assert_writer_revision_provisioned,
     provisioned_publisher,
-    provisioned_standards_src,
     PRODUCTION_REPOSITORY,
     QUARANTINE_REPOSITORY,
     REPO_ROOT,
@@ -57,7 +56,6 @@ from rehearsal_support import (
 pytestmark = [pytest.mark.rehearsal, requires_docker]
 
 WRITER_JOB = "quarantine-write"
-STANDARDS_SRC = provisioned_standards_src()  # verified + pinned checkout
 
 
 def writer_workflow() -> dict:
@@ -233,6 +231,7 @@ def test_full_positive_path_rehearsal(
     synth: dict,
     quarantine_registry: dict,
     promotion_registry: dict,
+    standards_src: Path,
 ) -> None:
     wf = writer_workflow()
     job = JobRunner(writer_workdir, path_prepend=[provider_dir], cwd=REPO_ROOT)
@@ -300,7 +299,7 @@ def test_full_positive_path_rehearsal(
             "EVIDENCE_RUN_ID": REAL_RUN_ID,
             "GITHUB_TOKEN": "rehearsal",
             "PYTHONDONTWRITEBYTECODE": "1",
-            "REHEARSAL_STANDARDS_SRC": str(STANDARDS_SRC),
+            "REHEARSAL_STANDARDS_SRC": str(standards_src),
             "REHEARSAL_API_ROOT": server.root,
         }
         result = job.run(
@@ -570,7 +569,9 @@ def test_authorization_failure_is_unobservable(
     job = JobRunner(tmp_path, cwd=REPO_ROOT)
     seed_placed_from_zip(tmp_path, synth["zip_path"])
     write_provider(provider_dir, artifact_digest=synth["zip_digest"])
-    env = {**base_inputs(synth["content_digest"]), "GH_TOKEN": "x",
+    env = {**base_inputs(synth["content_digest"]),
+           "WRITER_REGISTRY": quarantine_registry["registry"],
+           # no QUARANTINE_ACTOR/PASSWORD: a genuinely unauthenticated probe
            "MOCK_PROVIDER_STORE": str(provider_store_path(provider_dir)),
            "MOCK_GH_LOG": str(provider_dir / "mock-gh.log")}
     for name in ("Verify placed content digest and source revision",

@@ -24,6 +24,11 @@ def session_dropin_state(session_suffix):
 
 
 @pytest.fixture(scope="session")
+def standards_src():
+    return rehearsal_support.provisioned_standards_src()
+
+
+@pytest.fixture(scope="session")
 def candidate_zip(session_dir):
     return rehearsal_support.candidate_zip.__wrapped__(session_dir)
 

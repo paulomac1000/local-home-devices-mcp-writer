@@ -71,6 +71,7 @@ def provisioned_publisher() -> Path:
 
 
 def provisioned_standards_src() -> Path:
+    """Resolve and verify the pinned materializer checkout on demand."""
     value = os.environ.get("REHEARSAL_STANDARDS_SRC", "").strip()
     if not value:
         raise RuntimeError(
@@ -752,9 +753,6 @@ def materializer_loader(target: Path) -> None:
 # disposable registries
 # --------------------------------------------------------------------------
 
-STALE_DROPIN_SECONDS = 3600
-
-
 def _register_session_ports(state: dict, ports: list[int]) -> Path:
     """Maintain ONE session drop-in file covering every registry port used.
 
@@ -778,37 +776,19 @@ def _register_session_ports(state: dict, ports: list[int]) -> Path:
     return conf
 
 
-def _sweep_stale_dropins(current_suffix: str) -> None:
-    """Remove abandoned harness drop-ins; refuse foreign files in the namespace."""
-    conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
-    conf_dir.mkdir(parents=True, exist_ok=True)
-    import time as _time
-    now = _time.time()
-    for stale in conf_dir.glob("zz-rehearsal-*.conf"):
-        content = stale.read_text(encoding="utf-8", errors="replace")
-        is_harness_format = "[[registry]]" in content and 'location = "127.0.0.1:' in content
-        if not is_harness_format:
-            raise RuntimeError(
-                f"refusing to touch a non-harness file in the rehearsal "
-                f"namespace: {stale}"
-            )
-        if stale.stat().st_mtime < now - STALE_DROPIN_SECONDS:
-            stale.unlink()
-
-
-def _install_session_dropin(session_suffix: str, ports: list[int]) -> Path:
+def _register_session_dropin(session_suffix: str, ports: list[int]) -> Path:
     """Install this session's insecure-registry drop-in and return its path.
 
     containers-image tools on this host read the standard conf.d directory and
     ignore the environment overrides, so the harness installs a UNIQUELY named
-    drop-in (``zz-rehearsal-<suffix>.conf``, sorted last) into the user's
-    conf.d directory. The installation never touches any other file: if a file
-    with the session's name already exists, the setup refuses instead of
-    overwriting it, and teardown removes exactly the file this session created.
+    drop-in (``zz-rehearsal-<suffix>.conf``; the suffix is a random 10-hex
+    value, so a collision with an unrelated file is practically impossible).
+    The installer NEVER deletes or modifies any other file, and it refuses if
+    the session's own name is already taken instead of overwriting it.
+    Teardown removes exactly the file this session created.
     """
     conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
     conf_dir.mkdir(parents=True, exist_ok=True)
-    _sweep_stale_dropins(session_suffix)
     conf = conf_dir / f"zz-rehearsal-{session_suffix}.conf"
     if conf.exists():
         raise RuntimeError(
@@ -919,9 +899,10 @@ def quarantine_registry(session_dropin_state: dict, session_dir: Path) -> dict:
         capture_output=True, text=True, timeout=300,
     )
     if run.returncode != 0:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
         pytest.skip(f"cannot start disposable registry: {run.stderr.strip()[:200]}")
     try:
-        dropin = _register_session_ports(session_dropin_state, [port])
+        dropin = _register_session_dropin(session_dropin_state['suffix'], [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}",
                "repository": QUARANTINE_REPOSITORY,
@@ -943,9 +924,10 @@ def promotion_registry(session_dropin_state: dict, session_dir: Path) -> dict:
         capture_output=True, text=True, timeout=300,
     )
     if run.returncode != 0:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
         pytest.skip(f"cannot start disposable promotion registry: {run.stderr.strip()[:200]}")
     try:
-        dropin = _register_session_ports(session_dropin_state, [port])
+        dropin = _register_session_dropin(session_dropin_state['suffix'], [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}", "registry_dropin": dropin}
     finally:
