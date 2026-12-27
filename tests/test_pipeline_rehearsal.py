@@ -25,6 +25,7 @@ import yaml
 from rehearsal_support import (
     assert_writer_revision_provisioned,
     provisioned_publisher,
+    provisioned_standards_src,
     PRODUCTION_REPOSITORY,
     QUARANTINE_REPOSITORY,
     REPO_ROOT,
@@ -56,7 +57,7 @@ from rehearsal_support import (
 pytestmark = [pytest.mark.rehearsal, requires_docker]
 
 WRITER_JOB = "quarantine-write"
-STANDARDS_SRC = Path(__file__).resolve().parent.parent.parent / "ai-skills-authority" / "scripts"
+STANDARDS_SRC = provisioned_standards_src()  # verified + pinned checkout
 
 
 def writer_workflow() -> dict:
