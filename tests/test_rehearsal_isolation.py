@@ -74,15 +74,21 @@ class TestRegistryIsolation:
             dropin = rehearsal_support._register_session_ports(state, [15997])
             assert dropin.exists()
             assert self._digest(user_file) == before, "the user drop-in was modified"
-            # the session's own name is already taken: refuse, never overwrite
+            # a PRE-EXISTING file under the session's name is refused, never
+            # overwritten (re-registering the session's own file is a legal
+            # port merge, not a conflict)
+            pre_existing = self.conf_dir / f"zz-rehearsal-{session_suffix}.conf"
+            pre_existing.unlink()
+            pre_existing.write_text("# someone else's file\n", encoding="utf-8")
             try:
                 rehearsal_support._register_session_ports(state, [15996])
-                raise AssertionError("setup must refuse a taken session name")
+                raise AssertionError("setup must refuse a pre-existing foreign file")
             except RuntimeError:
                 pass
             assert self._digest(user_file) == before
         finally:
             rehearsal_support._remove_session_dropin(harness_file)
+            pre_existing.unlink(missing_ok=True)
         assert self._digest(user_file) == before, "the user drop-in was modified"
         assert not harness_file.exists()
 
@@ -143,8 +149,12 @@ class TestRegistryIsolation:
             with pytest.raises(RuntimeError, match="readiness timeout"):
                 next(generator)
         finally:
+            # every owned resource is released here, even when the expected
+            # failure changes: the generator's container and drop-in, and the
+            # test's own registry container
             generator.close()
             rehearsal_support._remove_session_dropin(state["path"])
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         listing = subprocess.run(
             ["docker", "ps", "-a", "--format", "{{.Names}}", "--filter",
              f"name=rehearsal-registry-c-{suffix}"],
