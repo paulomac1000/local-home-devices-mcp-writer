@@ -35,12 +35,12 @@ def candidate_metadata(candidate_zip):
 
 @pytest.fixture(scope="session")
 def quarantine_registry(session_suffix, session_dir):
-    yield from rehearsal_support.quarantine_registry.__wrapped__(session_suffix, session_dir)
+    yield from rehearsal_support.quarantine_registry.__wrapped__(session_dropin_state, session_dir)
 
 
 @pytest.fixture(scope="session")
 def promotion_registry(session_suffix, session_dir):
-    yield from rehearsal_support.promotion_registry.__wrapped__(session_suffix, session_dir)
+    yield from rehearsal_support.promotion_registry.__wrapped__(session_dropin_state, session_dir)
 
 
 @pytest.fixture(scope="session")
