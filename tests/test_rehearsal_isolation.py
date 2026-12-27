@@ -142,8 +142,9 @@ class TestRegistryIsolation:
             rehearsal_support, "_wait_registry",
             lambda _: (_ for _ in ()).throw(RuntimeError("readiness timeout")),
         )
+        state = {"suffix": session_suffix, "path": None, "ports": []}
         generator = rehearsal_support.promotion_registry.__wrapped__(
-            session_suffix, Path("/tmp/rehearsal-isolation-session")
+            state, Path("/tmp/rehearsal-isolation-session")
         )
         try:
             with pytest.raises(RuntimeError, match="readiness timeout"):
@@ -153,6 +154,7 @@ class TestRegistryIsolation:
             # the container is removed and the session drop-in is deleted,
             # nothing leaks into later sessions of the same pytest run
             generator.close()
+            rehearsal_support._remove_session_dropin(state["path"])
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         # the generator started its own container with a distinct suffix-based
         # name; both must be gone
