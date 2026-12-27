@@ -762,7 +762,6 @@ def _register_session_ports(state: dict, ports: list[int]) -> Path:
     """
     conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
     conf_dir.mkdir(parents=True, exist_ok=True)
-    _sweep_stale_dropins(state["suffix"])
     state["ports"] = sorted(set(state.get("ports", [])) | set(ports))
     conf = conf_dir / f"zz-rehearsal-{state['suffix']}.conf"
     if conf.exists() and conf not in (state.get("path"),):
@@ -776,30 +775,7 @@ def _register_session_ports(state: dict, ports: list[int]) -> Path:
     return conf
 
 
-def _register_session_dropin(session_suffix: str, ports: list[int]) -> Path:
-    """Install this session's insecure-registry drop-in and return its path.
 
-    containers-image tools on this host read the standard conf.d directory and
-    ignore the environment overrides, so the harness installs a UNIQUELY named
-    drop-in (``zz-rehearsal-<suffix>.conf``; the suffix is a random 10-hex
-    value, so a collision with an unrelated file is practically impossible).
-    The installer NEVER deletes or modifies any other file, and it refuses if
-    the session's own name is already taken instead of overwriting it.
-    Teardown removes exactly the file this session created.
-    """
-    conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
-    conf_dir.mkdir(parents=True, exist_ok=True)
-    conf = conf_dir / f"zz-rehearsal-{session_suffix}.conf"
-    if conf.exists():
-        raise RuntimeError(
-            f"refusing to overwrite an existing registry drop-in: {conf}"
-        )
-    entries = "".join(
-        f'[[registry]]\nlocation = "127.0.0.1:{port}"\ninsecure = true\n'
-        for port in ports
-    )
-    conf.write_text(entries, encoding="utf-8")
-    return conf
 
 
 def _remove_session_dropin(conf: Path | None) -> None:
