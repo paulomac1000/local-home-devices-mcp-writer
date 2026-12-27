@@ -764,6 +764,7 @@ def _register_session_ports(state: dict, ports: list[int]) -> Path:
     """
     conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
     conf_dir.mkdir(parents=True, exist_ok=True)
+    _sweep_stale_dropins(state["suffix"])
     state["ports"] = sorted(set(state.get("ports", [])) | set(ports))
     conf = conf_dir / f"zz-rehearsal-{state['suffix']}.conf"
     if conf.exists() and conf not in (state.get("path"),):
@@ -775,6 +776,24 @@ def _register_session_ports(state: dict, ports: list[int]) -> Path:
     conf.write_text(entries, encoding="utf-8")
     state["path"] = conf
     return conf
+
+
+def _sweep_stale_dropins(current_suffix: str) -> None:
+    """Remove abandoned harness drop-ins; refuse foreign files in the namespace."""
+    conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    import time as _time
+    now = _time.time()
+    for stale in conf_dir.glob("zz-rehearsal-*.conf"):
+        content = stale.read_text(encoding="utf-8", errors="replace")
+        is_harness_format = "[[registry]]" in content and 'location = "127.0.0.1:' in content
+        if not is_harness_format:
+            raise RuntimeError(
+                f"refusing to touch a non-harness file in the rehearsal "
+                f"namespace: {stale}"
+            )
+        if stale.stat().st_mtime < now - STALE_DROPIN_SECONDS:
+            stale.unlink()
 
 
 def _install_session_dropin(session_suffix: str, ports: list[int]) -> Path:
@@ -789,23 +808,7 @@ def _install_session_dropin(session_suffix: str, ports: list[int]) -> Path:
     """
     conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
     conf_dir.mkdir(parents=True, exist_ok=True)
-    # Ownership sweep: zz-rehearsal-*.conf belongs to this harness. Leftovers
-    # of ABANDONED earlier sessions (marker content + stale mtime) are removed;
-    # fresh files may belong to a concurrent live session and are left alone;
-    # anything without the harness marker is refused so a user file can never
-    # be overwritten or deleted.
-    import time as _time
-    now = _time.time()
-    for stale in conf_dir.glob("zz-rehearsal-*.conf"):
-        content = stale.read_text(encoding="utf-8", errors="replace")
-        is_harness_format = "[[registry]]" in content and 'location = "127.0.0.1:' in content
-        if not is_harness_format:
-            raise RuntimeError(
-                f"refusing to touch a non-harness file in the rehearsal "
-                f"namespace: {stale}"
-            )
-        if stale.stat().st_mtime < now - STALE_DROPIN_SECONDS:
-            stale.unlink()
+    _sweep_stale_dropins(session_suffix)
     conf = conf_dir / f"zz-rehearsal-{session_suffix}.conf"
     if conf.exists():
         raise RuntimeError(
