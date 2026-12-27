@@ -55,16 +55,28 @@ class TestRegistryIsolation:
         assert not harness_file.exists(), "the harness drop-in must be removed"
         # a name collision must refuse instead of overwriting: pre-create the
         # session-named file (simulating a stale leftover) and expect refusal
-        harness_file = CONF_DIR / "zz-rehearsal-collision.conf"
-        harness_file.write_text("[[registry]]\nlocation = 'stale'\n", encoding="utf-8")
-        stale_digest = _file_digest(harness_file)
+        # a non-harness file inside the rehearsal namespace must be refused,
+        # never overwritten or deleted
+        foreign_file = CONF_DIR / "zz-rehearsal-foreignfile.conf"
+        foreign_file.write_text("# my own notes, not a registry policy\n",
+                                encoding="utf-8")
+        foreign_digest = _file_digest(foreign_file)
         try:
-            rehearsal_support._install_session_dropin("collision", [15996])
-            raise AssertionError("setup must refuse an existing drop-in name")
+            rehearsal_support._install_session_dropin("foreigncheck", [15996])
+            raise AssertionError("setup must refuse a foreign file in the namespace")
         except RuntimeError:
             pass
-        assert _file_digest(harness_file) == stale_digest, "the stale file was overwritten"
+        assert _file_digest(foreign_file) == foreign_digest
         assert _file_digest(user_file) == before
+        # a stale harness-format leftover is swept by the next session
+        stale_harness = CONF_DIR / "zz-rehearsal-staleold.conf"
+        stale_harness.write_text(
+            '[[registry]]\nlocation = "127.0.0.1:15995"\ninsecure = true\n',
+            encoding="utf-8")
+        rehearsal_support._install_session_dropin("sweeptest", [15995])
+        assert not stale_harness.exists(), "stale harness drop-in must be swept"
+        rehearsal_support._remove_session_dropin(
+            CONF_DIR / "zz-rehearsal-sweeptest.conf")
 
     def test_sequential_sessions_get_unique_resources(self, session_dir: Path) -> None:
         resources: list[tuple[str, int]] = []

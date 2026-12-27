@@ -764,6 +764,19 @@ def _install_session_dropin(session_suffix: str, ports: list[int], _attempts: in
     """
     conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
     conf_dir.mkdir(parents=True, exist_ok=True)
+    # Ownership sweep: zz-rehearsal-*.conf belongs to this harness. Remove
+    # leftovers from aborted previous runs, but only files that carry the
+    # harness marker content; anything else in the namespace is refused so a
+    # user file can never be overwritten or deleted.
+    for stale in conf_dir.glob("zz-rehearsal-*.conf"):
+        content = stale.read_text(encoding="utf-8", errors="replace")
+        if "[[registry]]" in content and 'location = "127.0.0.1:' in content:
+            stale.unlink()
+        elif stale.name != f"zz-rehearsal-{session_suffix}.conf":
+            raise RuntimeError(
+                f"refusing to touch a non-harness file in the rehearsal "
+                f"namespace: {stale}"
+            )
     conf = conf_dir / f"zz-rehearsal-{session_suffix}.conf"
     if conf.exists():
         raise RuntimeError(
