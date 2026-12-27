@@ -142,7 +142,8 @@ class TestRegistryIsolation:
             rehearsal_support, "_wait_registry",
             lambda _: (_ for _ in ()).throw(RuntimeError("readiness timeout")),
         )
-        state = {"suffix": session_suffix, "path": None, "ports": []}
+        state = {"suffix": f"{session_suffix}rdy", "path": None, "ports": []}
+        (CONF_DIR / f"zz-rehearsal-{state['suffix']}.conf").unlink(missing_ok=True)
         generator = rehearsal_support.promotion_registry.__wrapped__(
             state, Path("/tmp/rehearsal-isolation-session")
         )
