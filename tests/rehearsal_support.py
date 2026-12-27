@@ -752,7 +752,32 @@ def materializer_loader(target: Path) -> None:
 # disposable registries
 # --------------------------------------------------------------------------
 
-def _install_session_dropin(session_suffix: str, ports: list[int], _attempts: int = 0) -> Path:
+STALE_DROPIN_SECONDS = 3600
+
+
+def _register_session_ports(state: dict, ports: list[int]) -> Path:
+    """Maintain ONE session drop-in file covering every registry port used.
+
+    The quarantine and promotion fixtures share the session state; each new
+    port is appended and the file is rewritten. The file is removed by the
+    state fixture teardown.
+    """
+    conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    state["ports"] = sorted(set(state.get("ports", [])) | set(ports))
+    conf = conf_dir / f"zz-rehearsal-{state['suffix']}.conf"
+    if conf.exists() and conf not in (state.get("path"),):
+        raise RuntimeError(f"refusing to overwrite an existing drop-in: {conf}")
+    entries = "".join(
+        f'[[registry]]\nlocation = "127.0.0.1:{port}"\ninsecure = true\n'
+        for port in state["ports"]
+    )
+    conf.write_text(entries, encoding="utf-8")
+    state["path"] = conf
+    return conf
+
+
+def _install_session_dropin(session_suffix: str, ports: list[int]) -> Path:
     """Install this session's insecure-registry drop-in and return its path.
 
     containers-image tools on this host read the standard conf.d directory and
@@ -764,19 +789,23 @@ def _install_session_dropin(session_suffix: str, ports: list[int], _attempts: in
     """
     conf_dir = Path.home() / ".config" / "containers" / "registries.conf.d"
     conf_dir.mkdir(parents=True, exist_ok=True)
-    # Ownership sweep: zz-rehearsal-*.conf belongs to this harness. Remove
-    # leftovers from aborted previous runs, but only files that carry the
-    # harness marker content; anything else in the namespace is refused so a
-    # user file can never be overwritten or deleted.
+    # Ownership sweep: zz-rehearsal-*.conf belongs to this harness. Leftovers
+    # of ABANDONED earlier sessions (marker content + stale mtime) are removed;
+    # fresh files may belong to a concurrent live session and are left alone;
+    # anything without the harness marker is refused so a user file can never
+    # be overwritten or deleted.
+    import time as _time
+    now = _time.time()
     for stale in conf_dir.glob("zz-rehearsal-*.conf"):
         content = stale.read_text(encoding="utf-8", errors="replace")
-        if "[[registry]]" in content and 'location = "127.0.0.1:' in content:
-            stale.unlink()
-        elif stale.name != f"zz-rehearsal-{session_suffix}.conf":
+        is_harness_format = "[[registry]]" in content and 'location = "127.0.0.1:' in content
+        if not is_harness_format:
             raise RuntimeError(
                 f"refusing to touch a non-harness file in the rehearsal "
                 f"namespace: {stale}"
             )
+        if stale.stat().st_mtime < now - STALE_DROPIN_SECONDS:
+            stale.unlink()
     conf = conf_dir / f"zz-rehearsal-{session_suffix}.conf"
     if conf.exists():
         raise RuntimeError(
@@ -824,6 +853,17 @@ def _wait_registry(port: int) -> None:
 def session_suffix() -> str:
     """Unique per pytest session: parallel sessions never share resources."""
     return uuid.uuid4().hex[:10]
+
+
+@pytest.fixture(scope="session")
+def session_dropin_state(session_suffix) -> dict:
+    """One drop-in file per session covering all registry ports; removed at
+    session teardown (parallel sessions keep their own files)."""
+    state = {"suffix": session_suffix, "path": None, "ports": []}
+    try:
+        yield state
+    finally:
+        _remove_session_dropin(state["path"])
 
 
 @pytest.fixture(scope="session")
@@ -877,9 +917,8 @@ def quarantine_registry(session_suffix: str, session_dir: Path) -> dict:
     )
     if run.returncode != 0:
         pytest.skip(f"cannot start disposable registry: {run.stderr.strip()[:200]}")
-    dropin: Path | None = None
     try:
-        dropin = _install_session_dropin(session_suffix, [port])
+        dropin = _register_session_ports(session_dropin_state, [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}",
                "repository": QUARANTINE_REPOSITORY,
@@ -887,7 +926,6 @@ def quarantine_registry(session_suffix: str, session_dir: Path) -> dict:
                "registry_dropin": dropin}
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
-        _remove_session_dropin(dropin)
 
 
 @pytest.fixture(scope="session")
@@ -902,14 +940,12 @@ def promotion_registry(session_suffix: str, session_dir: Path) -> dict:
     )
     if run.returncode != 0:
         pytest.skip(f"cannot start disposable promotion registry: {run.stderr.strip()[:200]}")
-    dropin: Path | None = None
     try:
-        dropin = _install_session_dropin(session_suffix, [port])
+        dropin = _register_session_ports(session_dropin_state, [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}", "registry_dropin": dropin}
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
-        _remove_session_dropin(dropin)
 
 
 def registry_catalog_digest(registry: str, repository: str, tag: str) -> str | None:

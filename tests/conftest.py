@@ -19,6 +19,11 @@ def session_suffix():
 
 
 @pytest.fixture(scope="session")
+def session_dropin_state(session_suffix):
+    yield from rehearsal_support.session_dropin_state.__wrapped__(session_suffix)
+
+
+@pytest.fixture(scope="session")
 def candidate_zip(session_dir):
     return rehearsal_support.candidate_zip.__wrapped__(session_dir)
 
