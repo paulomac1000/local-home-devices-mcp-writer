@@ -23,7 +23,7 @@ import pytest
 import yaml
 
 from rehearsal_support import (
-    LHD_PUBLISH_YML,
+    provisioned_publisher,
     PRODUCTION_REPOSITORY,
     QUARANTINE_REPOSITORY,
     REPO_ROOT,
@@ -63,8 +63,9 @@ def writer_workflow() -> dict:
 
 
 def publish_workflow() -> dict:
-    assert LHD_PUBLISH_YML.exists(), f"publisher workflow not found: {LHD_PUBLISH_YML}"
-    return load_workflow(LHD_PUBLISH_YML)
+    publisher = provisioned_publisher()
+    assert publisher.is_file(), f"publisher workflow not found: {publisher}"
+    return load_workflow(publisher)
 
 
 @pytest.fixture(scope="session")
