@@ -36,7 +36,7 @@ class TestRegistryIsolation:
     def test_user_dropin_untouched_by_fixture_lifecycle(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        user_file = CONF_DIR / "zz-rehearsal-user-existing.conf"
+        user_file = CONF_DIR / "zz-user-own-policy.conf"
         user_file.parent.mkdir(parents=True, exist_ok=True)
         user_file.write_text("[[registry]]\nlocation = 'example.user'\ninsecure = true\n",
                              encoding="utf-8")
@@ -62,12 +62,18 @@ class TestRegistryIsolation:
                                 encoding="utf-8")
         foreign_digest = _file_digest(foreign_file)
         try:
-            rehearsal_support._install_session_dropin("foreigncheck", [15996])
-            raise AssertionError("setup must refuse a foreign file in the namespace")
-        except RuntimeError:
-            pass
-        assert _file_digest(foreign_file) == foreign_digest
-        assert _file_digest(user_file) == before
+            try:
+                rehearsal_support._install_session_dropin("foreigncheck", [15996])
+                raise AssertionError("setup must refuse a foreign file in the namespace")
+            except RuntimeError:
+                pass
+            assert _file_digest(foreign_file) == foreign_digest
+            assert _file_digest(user_file) == before
+        finally:
+            # this file was created by the TEST (simulating a foreign file in
+            # the harness namespace); the refusal path leaves it in place, so
+            # the test itself owns its cleanup
+            foreign_file.unlink()
         # a stale harness-format leftover is swept by the next session
         stale_harness = CONF_DIR / "zz-rehearsal-staleold.conf"
         stale_harness.write_text(
@@ -79,6 +85,11 @@ class TestRegistryIsolation:
             CONF_DIR / "zz-rehearsal-sweeptest.conf")
 
     def test_sequential_sessions_get_unique_resources(self, session_dir: Path) -> None:
+        # harness-owned namespace: remove leftovers of aborted earlier runs
+        subprocess.run(["docker", "ps", "-a", "-q", "--filter", "name=rehearsal-registry-"],
+                       capture_output=True, text=True)
+        subprocess.run("docker ps -a -q --filter name=rehearsal-registry- | xargs -r docker rm -f",
+                       shell=True, capture_output=True)
         resources: list[tuple[str, int]] = []
         dropins: list[Path] = []
         try:
@@ -111,6 +122,8 @@ class TestRegistryIsolation:
     def test_readiness_failure_still_cleans_up(
         self, session_suffix: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        subprocess.run("docker ps -a -q --filter name=rehearsal-registry- | xargs -r docker rm -f",
+                       shell=True, capture_output=True)
         name = f"rehearsal-registry-c-{session_suffix}"
         port = rehearsal_support._free_loopback_port()
         run = subprocess.run(
