@@ -27,7 +27,6 @@ from rehearsal_support import (
     PRODUCTION_REPOSITORY,
     QUARANTINE_REPOSITORY,
     REPO_ROOT,
-    REGISTRY_A_PORT,
     REGISTRY_PASSWORD,
     REGISTRY_USER,
     REAL_ARTIFACT_ID,
@@ -113,12 +112,13 @@ def base_inputs(content_digest: str | None = None) -> dict[str, str]:
         "RUN_ID": REAL_RUN_ID,
         "ARTIFACT_ID": REAL_ARTIFACT_ID,
         "CONTENT_DIGEST": content_digest or "",
-        "WRITER_REGISTRY": f"127.0.0.1:{REGISTRY_A_PORT}",
+        # mock-only value; real registries come from the session fixtures
+        "WRITER_REGISTRY": "127.0.0.1:15999",
         "QUARANTINE_REPOSITORY": QUARANTINE_REPOSITORY,
         "QUARANTINE_ACTOR": REGISTRY_USER,
         "QUARANTINE_PASSWORD": REGISTRY_PASSWORD,
         "PRODUCTION_REPOSITORY": PRODUCTION_REPOSITORY,
-        "WRITER_REPOSITORY": "paulomac1000/local-home-devices-mcp-execution",
+        "WRITER_REPOSITORY": "paulomac1000/local-home-devices-mcp-writer",
         # rendered production env block of the validation step (fixed values a
         # dispatch payload cannot influence)
         "AUTHORIZED_REGISTRY": "ghcr.io",
@@ -233,24 +233,35 @@ def test_full_positive_path_rehearsal(
 ) -> None:
     wf = writer_workflow()
     job = JobRunner(writer_workdir, path_prepend=[provider_dir], cwd=REPO_ROOT)
-    rehearsal_flag = {"WRITER_REHEARSAL_TARGET": "1"}
+    rehearsal_flag = {"WRITER_REHEARSAL_TARGET": "1",
+                      "CONTAINERS_REGISTRIES_CONF": str(quarantine_registry["registry_conf"])}
 
-    # (1) checkout identity of the writer source under test: the local tree
-    # must contain the pinned revision and the executed workflow bytes must be
-    # identical to the pinned workflow, so this rehearsal qualifies the same
-    # writer the production orchestrate job dispatches.
-    ancestor = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", WRITER_PIN, "HEAD"],
-        cwd=REPO_ROOT, capture_output=True, text=True,
+    # (1) exact source identity of the writer under test: the provisioned
+    # revision must be the checkout HEAD, the tree pristine and the executed
+    # workflow bytes identical to that revision. An ancestry check alone would
+    # not prove exact source identity.
+    assert_writer_revision_provisioned()
+    head = subprocess.run(["git", "rev-parse", "HEAD"],
+                          cwd=REPO_ROOT, capture_output=True, text=True)
+    assert head.stdout.strip() == WRITER_PIN, (
+        f"checkout HEAD {head.stdout.strip()[:12]} != the provisioned "
+        f"revision {WRITER_PIN[:12]}; run the rehearsal from an exact "
+        "detached checkout of the qualified writer"
     )
-    assert ancestor.returncode == 0, f"checkout does not contain the pinned writer {WRITER_PIN}"
+    pristine = subprocess.run(["git", "status", "--porcelain"],
+                              cwd=REPO_ROOT, capture_output=True, text=True)
+    assert not pristine.stdout.strip(), (
+        "writer checkout is dirty; a qualified rehearsal requires pristine "
+        f"source: {pristine.stdout[:200]}"
+    )
     pinned_workflow = subprocess.run(
         ["git", "show", f"{WRITER_PIN}:.github/workflows/quarantine-writer.yml"],
         cwd=REPO_ROOT, capture_output=True, text=True,
     )
     current_workflow = (REPO_ROOT / ".github/workflows/quarantine-writer.yml").read_text(encoding="utf-8")
     assert pinned_workflow.stdout == current_workflow, (
-        "quarantine-writer.yml drifted from the pinned revision; re-qualify before rehearsing"
+        "quarantine-writer.yml drifted from the provisioned revision; "
+        "re-qualify before rehearsing"
     )
 
     # (2) dispatch input validation
@@ -369,11 +380,12 @@ def test_full_positive_path_rehearsal(
         "MOCK_PROVIDER_STORE": str(provider_store_path(provider_dir)),
         "MOCK_GH_LOG": str(provider_dir / "mock-gh.log"),
         "MOCK_RECEIPT_SOURCE": str(receipt_path),
-        "WRITER_REPOSITORY": "paulomac1000/local-home-devices-mcp-execution",
+        "WRITER_REPOSITORY": "paulomac1000/local-home-devices-mcp-writer",
         "WRITER_REVISION": WRITER_PIN,
         "WRITER_REF": WRITER_REF,
         "WRITER_WORKFLOW": "quarantine-writer.yml",
-        "WRITER_REGISTRY": f"127.0.0.1:{REGISTRY_A_PORT}",
+        # mock-only value; real registries come from the session fixtures
+        "WRITER_REGISTRY": "127.0.0.1:15999",
         "QUARANTINE_REPOSITORY": QUARANTINE_REPOSITORY,
         "REVISION": REVISION,
         "RUN_ID": REAL_RUN_ID,
@@ -591,9 +603,9 @@ def test_registry_conflict_refused_before_mutation(
     import tarfile
     import io
 
-    assert docker("tag", "node:22",
+    assert docker("tag", foreign_image,
                   f"{quarantine_registry['registry']}/{QUARANTINE_REPOSITORY}:sha-{rev}",
-                  check=False).returncode == 0, "conflict fixture requires node:22 locally"
+                  check=False).returncode == 0, "controlled foreign image must tag cleanly"
     docker("push", f"{quarantine_registry['registry']}/{QUARANTINE_REPOSITORY}:sha-{rev}")
     before = registry_catalog_digest(quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{rev}")
     result = job.run(step_script(wf, WRITER_JOB, "Classify the quarantine reference before any mutation"), env)
@@ -609,10 +621,10 @@ def test_registry_conflict_refused_before_mutation(
 
 ORCH_BASE = {
     "GH_TOKEN": "rehearsal",
-    "WRITER_REPOSITORY": "paulomac1000/local-home-devices-mcp-execution",
+    "WRITER_REPOSITORY": "paulomac1000/local-home-devices-mcp-writer",
     "WRITER_REVISION": WRITER_PIN,
     "WRITER_REF": WRITER_REF,
-    "WRITER_REGISTRY": f"127.0.0.1:{REGISTRY_A_PORT}",
+    "WRITER_REGISTRY": "127.0.0.1:15999",  # mock-only value
     "WRITER_WORKFLOW": "quarantine-writer.yml",
     "QUARANTINE_REPOSITORY": QUARANTINE_REPOSITORY,
     "REVISION": REVISION,
@@ -652,8 +664,8 @@ def test_dispatch_response_with_run_id_writes_output_directly(
     publish = publish_workflow()
     write_provider(provider_dir, dispatch_response=json.dumps({
         "workflow_run_id": 4242,
-        "run_url": "https://api.github.com/repos/paulomac1000/local-home-devices-mcp-execution/actions/runs/4242",
-        "html_url": "https://github.com/paulomac1000/local-home-devices-mcp-execution/actions/runs/4242",
+        "run_url": "https://api.github.com/repos/paulomac1000/local-home-devices-mcp-writer/actions/runs/4242",
+        "html_url": "https://github.com/paulomac1000/local-home-devices-mcp-writer/actions/runs/4242",
     }))
     job = orch_job(tmp_path, provider_dir)
     result = job.run(step_script(publish, "orchestrate", "Dispatch the pinned quarantine writer"),
@@ -703,9 +715,22 @@ def test_dispatch_http_failure_no_retry(provider_dir: Path, tmp_path: Path) -> N
     result = job.run(step_script(publish, "orchestrate", "Dispatch the pinned quarantine writer"),
                      orch_env(provider_dir))
     assert not result.ok
+    # Count every real dispatch ATTEMPT in the provider invocation log: the
+    # HTTP failure path exits before dispatch-log.jsonl is written, so that
+    # file cannot detect a retry loop.
+    mock_log = provider_dir / "mock-gh.log"
+    attempts = sum(
+        1 for line in mock_log.read_text().splitlines()
+        if "dispatches" in line and "POST" in line.upper()
+    )
+    assert attempts == 1, (
+        f"exactly one dispatch attempt is allowed, found {attempts}; "
+        "a refused dispatch must never be retried"
+    )
     dispatch_log = provider_dir / "dispatch-log.jsonl"
-    count = len(dispatch_log.read_text().splitlines()) if dispatch_log.exists() else 0
-    assert count == 0, "a refused dispatch must never be retried"
+    assert not dispatch_log.exists() or not dispatch_log.read_text().strip(), (
+        "a refused dispatch must never be recorded as accepted"
+    )
 
 
 def test_orchestrate_receipt_binding_rejects_wrong_attempt(
@@ -720,7 +745,7 @@ def test_orchestrate_receipt_binding_rejects_wrong_attempt(
         "image_config_digest": "sha256:" + "c" * 64,
         "quarantine_registry_digest": "sha256:" + "a" * 64,
         "quarantine_repository": QUARANTINE_REPOSITORY,
-        "writer_repository": "paulomac1000/local-home-devices-mcp-execution",
+        "writer_repository": "paulomac1000/local-home-devices-mcp-writer",
         "writer_workflow_revision": WRITER_PIN,
         "writer_run_id": "999001",
         "writer_run_attempt": "3",
@@ -764,7 +789,7 @@ def test_missing_provider_output_refuses_publisher(provider_dir: Path, tmp_path:
     publish = publish_workflow()
     job = JobRunner(tmp_path, cwd=REPO_ROOT)
     env = {
-        "QUARANTINE_REGISTRY": f"127.0.0.1:{REGISTRY_A_PORT}",
+        "QUARANTINE_REGISTRY": "127.0.0.1:15999",  # mock-only value
         "QUARANTINE_REPOSITORY": QUARANTINE_REPOSITORY,
         "EXPECTED_DIGEST": "",
         "REVISION": REVISION,

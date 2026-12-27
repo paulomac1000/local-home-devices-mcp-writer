@@ -88,17 +88,34 @@ def iter_uses(node, path: str, hits: list) -> None:
             iter_uses(item, f"{path}[{index}]", hits)
 
 
+def normalize_triggers(decl):
+    """Normalize an ``on:`` declaration to a set of event names.
+
+    Handles the scalar (``on: push``), list (``on: [push, pull_request]``) and
+    mapping (``on: {push: ...}``) forms, plus the PyYAML 1.1 quirk that reads
+    the bare ``on`` key as the boolean ``True``. Invalid declarations raise.
+    """
+    if decl is None:
+        return set()
+    if isinstance(decl, str):
+        return {decl}
+    if isinstance(decl, list):
+        return {item for item in decl}
+    if isinstance(decl, dict):
+        return {str(key) for key in decl}
+    raise ValueError(f"invalid trigger declaration: {decl!r}")
+
+
 def check_workflow(path: Path) -> list:
     """Return the list of privileged (packages: write) job names or raise."""
     doc = yaml.safe_load(path.read_text())
     if doc is None:
         return []
     location = str(path)
-    triggers = doc.get(True, doc.get("on", {}))
-    if isinstance(triggers, dict):
-        unexpected = set(triggers) - ALLOWED_TRIGGERS
-        if unexpected:
-            raise fail(location, f"disallowed triggers: {sorted(unexpected)}")
+    triggers = normalize_triggers(doc.get(True, doc.get("on", {})))
+    disallowed = triggers - ALLOWED_TRIGGERS
+    if disallowed:
+        raise fail(location, f"disallowed triggers: {sorted(disallowed)}")
     wf_scope = _scope(doc.get("permissions"))
     if isinstance(wf_scope, str):
         if wf_scope == "write-all":
@@ -110,6 +127,15 @@ def check_workflow(path: Path) -> list:
     if wf_scope.get("packages") == "write":
         raise fail(location, "workflow-level packages: write is forbidden "
                             "(it would leak to any ungated job through inheritance)")
+    privileged_jobs = [
+        name for name, job in (doc.get("jobs") or {}).items()
+        if job.get("environment") == PRIVILEGED_ENV
+    ]
+    if privileged_jobs and "workflow_dispatch" not in triggers:
+        raise fail(location,
+                   "the privileged writer workflow must declare the "
+                   "workflow_dispatch trigger: the release publisher dispatches "
+                   "it, and push/pull_request alone cannot dispatch it")
     violations_privileged = []
     for job_name, job in (doc.get("jobs") or {}).items():
         scope = effective_permissions(doc, job)
@@ -127,19 +153,37 @@ def check_workflow(path: Path) -> list:
                            "effective packages: write without the "
                            f"{PRIVILEGED_ENV} environment gate (check "
                            "inheritance, write-all and explicit declarations)")
-            if "contents" not in scope or scope["contents"] != "read":
+            required = {"contents": "read", "packages": "write", "actions": "read"}
+            if scope != required:
                 raise fail(f"{location}#{job_name}",
-                           "privileged job must keep contents: read")
+                           f"privileged job must carry exactly {required}, got {scope}")
             violations_privileged.append(job_name)
         elif gated:
             raise fail(f"{location}#{job_name}",
                        f"the {PRIVILEGED_ENV}-gated job lost packages: write; "
                        "the writer could no longer push to the quarantine registry")
         if not gated:
-            extra = set(scope) - NON_GATED_ALLOWED
-            if extra:
+            # Authority model: level "write" grants authority anywhere, "none"
+            # disables a scope entirely (no authority), "read" is the only
+            # non-gated level, anything else is invalid configuration.
+            for scope_name, level in scope.items():
+                if level == "write":
+                    raise fail(f"{location}#{job_name}",
+                               f"non-gated job holds write authority: "
+                               f"{scope_name}: write (check inheritance, "
+                               "write-all and explicit declarations)")
+                if level == "none":
+                    continue
+                if level != "read":
+                    raise fail(f"{location}#{job_name}",
+                               f"invalid permission level: {scope_name}: {level!r}")
+            unexpected_scopes = set(scope) - NON_GATED_ALLOWED - {
+                name for name, level in scope.items() if level == "none"
+            }
+            if unexpected_scopes:
                 raise fail(f"{location}#{job_name}",
-                           f"non-gated job holds non-read-scope permissions: {sorted(extra)}")
+                           f"non-gated job holds unexpected permission scopes: "
+                           f"{sorted(unexpected_scopes)}")
     uses: list = []
     iter_uses(doc, location, uses)
     for where, ref in uses:
@@ -153,16 +197,18 @@ def check_workflow(path: Path) -> list:
     return violations_privileged
 
 
-def main() -> int:
+def main(base_dir: Path | None = None) -> int:
+    root = Path(base_dir) if base_dir is not None else Path(".")
+    workflows = root / WORKFLOW_DIR
     privileged: list = []
-    files = sorted(WORKFLOW_DIR.glob("*.y*ml")) if WORKFLOW_DIR.is_dir() else []
+    files = sorted(workflows.glob("*.y*ml")) if workflows.is_dir() else []
     if not files:
         print("no workflows found", file=sys.stderr)
         return 1
     for path in files:
         privileged.extend(check_workflow(path))
     if len(privileged) != 1 or privileged != ["quarantine-write"]:
-        raise fail(str(WORKFLOW_DIR),
+        raise fail(str(workflows),
                    f"expected exactly one privileged job 'quarantine-write', got {privileged}")
     print(f"workflow contracts OK ({len(files)} workflows, 1 privileged job)")
     return 0

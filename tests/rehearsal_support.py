@@ -23,8 +23,10 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import time
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -46,12 +48,49 @@ REAL_PROVIDER_ARCHIVE_DIGEST = (
     "sha256:5a981a1900815e16a709ec69aea896cad1cac287c8b2be524bba06e199bd98d1"
 )
 PRODUCTION_REPOSITORY = "paulomac1000/local-home-devices-mcp"
-LHD_PUBLISH_YML = Path(
-    os.environ.get(
-        "LHD_PUBLISH_YML",
-        "/home/pablo/src/local-home-devices-mcp/.github/workflows/publish.yml",
-    )
+# Provisioned external sources (reproducibility contract): the rehearsal
+# qualifies the REAL publisher and the REAL canonical materializer, so both
+# must be provisioned explicitly. See tests/REHEARSAL_SETUP.md.
+MATERIALIZER_AUTHORITY = os.environ.get(
+    "REHEARSAL_MATERIALIZER_AUTHORITY",
+    "a94d46f13f5ce4b91c1ec43d61211f0045073a70",
 )
+
+
+def provisioned_publisher() -> Path:
+    value = os.environ.get("LHD_PUBLISH_YML", "").strip()
+    if not value:
+        raise RuntimeError(
+            "LHD_PUBLISH_YML is not set: point it at the candidate "
+            "repository's .github/workflows/publish.yml (tests/REHEARSAL_SETUP.md)"
+        )
+    path = Path(value)
+    if not path.is_file():
+        raise RuntimeError(f"LHD_PUBLISH_YML does not exist: {path}")
+    return path
+
+
+def provisioned_standards_src() -> Path:
+    value = os.environ.get("REHEARSAL_STANDARDS_SRC", "").strip()
+    if not value:
+        raise RuntimeError(
+            "REHEARSAL_STANDARDS_SRC is not set: point it at the pinned "
+            f"ai-skills checkout's scripts directory (revision "
+            f"{MATERIALIZER_AUTHORITY[:12]}; tests/REHEARSAL_SETUP.md)"
+        )
+    src = Path(value)
+    if not src.is_dir():
+        raise RuntimeError(f"REHEARSAL_STANDARDS_SRC does not exist: {src}")
+    head = subprocess.run(["git", "-C", str(src.parent), "rev-parse", "HEAD"],
+                          capture_output=True, text=True)
+    if head.returncode != 0:
+        raise RuntimeError(f"REHEARSAL_STANDARDS_SRC is not a git checkout: {src}")
+    if head.stdout.strip() != MATERIALIZER_AUTHORITY:
+        raise RuntimeError(
+            f"materializer checkout at {head.stdout.strip()[:12]} "
+            f"!= pinned authority {MATERIALIZER_AUTHORITY[:12]} ({src.parent})"
+        )
+    return src
 
 REGISTRY_A_PORT = int(os.environ.get("REHEARSAL_REGISTRY_A_PORT", "15055"))
 REGISTRY_B_PORT = int(os.environ.get("REHEARSAL_REGISTRY_B_PORT", "15056"))
@@ -146,6 +185,7 @@ def run_step(
     env_file.write_text("", encoding="utf-8")
     out_file.write_text("", encoding="utf-8")
     step_env = dict(os.environ)
+    step_env.pop("RUNNER_TEMP", None)  # never inherit the parent runner temp
     step_env.update(env)
     step_env["GITHUB_ENV"] = str(env_file)
     step_env["GITHUB_OUTPUT"] = str(out_file)
@@ -226,6 +266,7 @@ class JobRunner:
             out_file.write_text("", encoding="utf-8")
         script = render_expressions(script, job_env, self.out_files)
         step_env = dict(os.environ)
+        step_env.pop("RUNNER_TEMP", None)  # never inherit the parent runner temp
         step_env.update(job_env)
         step_env["GITHUB_ENV"] = str(self.env_file)
         step_env["GITHUB_OUTPUT"] = str(out_file)
@@ -540,7 +581,20 @@ def write_provider(
     return store
 
 
-WRITER_PIN = "081910a6351471eb59b05906738298c22e703e3d"
+# The qualified writer revision is provisioned per qualification run via
+# REHEARSAL_WRITER_REVISION (embedding a future commit SHA inside its own
+# source would be self-referential and unverifiable).
+WRITER_PIN = os.environ.get("REHEARSAL_WRITER_REVISION", "").strip()
+
+
+def assert_writer_revision_provisioned() -> str:
+    revision = os.environ.get("REHEARSAL_WRITER_REVISION", "").strip()
+    if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+        raise AssertionError(
+            "REHEARSAL_WRITER_REVISION must be provisioned as a full 40-hex "
+            "commit SHA for this behavioral rehearsal (tests/REHEARSAL_SETUP.md)"
+        )
+    return revision
 WRITER_REF = "writer-v1"
 
 
@@ -698,50 +752,66 @@ def materializer_loader(target: Path) -> None:
 # disposable registries
 # --------------------------------------------------------------------------
 
-INSECURE_CONF = Path.home() / ".config/containers/registries.conf.d/rehearsal-disposable.conf"
+def _session_registry_conf(session_dir: Path, ports: list[int]) -> Path:
+    """Session-scoped insecure-registry configuration.
 
-
-def _allow_insecure_disposable_registries() -> None:
-    """Local-only container config: treat the disposable registries as HTTP.
-
-    Production skopeo targets ghcr.io over HTTPS and never sees this file.
+    Lives beside the session directory (never in the user's home), is passed
+    to containers-image tools through CONTAINERS_REGISTRIES_CONF, and is
+    removed with the session. The user's global registry configuration is
+    never read, written or deleted.
     """
-    INSECURE_CONF.parent.mkdir(parents=True, exist_ok=True)
-    INSECURE_CONF.write_text(
-        "[[registry]]\n"
-        f'location = "127.0.0.1:{REGISTRY_A_PORT}"\n'
-        "insecure = true\n"
-        "[[registry]]\n"
-        f'location = "127.0.0.1:{REGISTRY_B_PORT}"\n'
-        "insecure = true\n",
-        encoding="utf-8",
+    conf = session_dir / "containers" / "registries.conf.d" / "rehearsal-disposable.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    entries = "".join(
+        f'[[registry]]\nlocation = "127.0.0.1:{port}"\ninsecure = true\n'
+        for port in ports
     )
+    conf.write_text(entries, encoding="utf-8")
+    return conf
 
 
-def _wait_registry(port: int) -> None:
-    import urllib.error
-    import urllib.request
-
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v2/", timeout=2) as response:
-                if response.status == 200:
-                    return
-        except urllib.error.HTTPError as error:
-            if error.code == 401:
-                return
-            time.sleep(0.5)
-        except Exception:
-            time.sleep(0.5)
-    raise RuntimeError(f"registry on port {port} did not become ready")
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 @pytest.fixture(scope="session")
-def quarantine_registry(session_dir: Path) -> dict:
-    """Disposable quarantine-like registry with htpasswd authentication."""
-    name = "rehearsal-registry-a"
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+def session_suffix() -> str:
+    """Unique per pytest session: parallel sessions never share resources."""
+    return uuid.uuid4().hex[:10]
+
+
+@pytest.fixture(scope="session")
+def foreign_image(session_suffix: str, session_dir: Path) -> str:
+    """A controlled foreign image for the registry-conflict fixture.
+
+    Built locally from a minimal label-only Dockerfile; the conflict test must
+    not depend on unrelated images left in the local store by other work.
+    """
+    build_dir = session_dir / "foreign-image"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    (build_dir / "Dockerfile").write_text(
+        'FROM scratch\nLABEL org.rehearsal.foreign="controlled"\n',
+        encoding="utf-8",
+    )
+    tag = f"rehearsal-foreign-{session_suffix}:local"
+    docker("build", "-q", "-t", tag, str(build_dir))
+    yield tag
+    docker("rmi", tag, check=False)
+
+
+@pytest.fixture(scope="session")
+def quarantine_registry(session_suffix: str, session_dir: Path) -> dict:
+    """Disposable quarantine-like registry with htpasswd authentication.
+
+    Session-unique container name, a free loopback-only host port and a
+    session-scoped registry configuration. Readiness and yield run inside
+    try, resource cleanup runs in finally, so a readiness timeout cannot
+    leak the container or the configuration.
+    """
+    name = f"rehearsal-registry-a-{session_suffix}"
+    port = _free_loopback_port()
     auth_dir = session_dir / "registries" / "a-auth"
     auth_dir.mkdir(parents=True, exist_ok=True)
     htpasswd = auth_dir / "htpasswd"
@@ -752,7 +822,8 @@ def quarantine_registry(session_dir: Path) -> dict:
     hashed = bcrypt.hashpw(REGISTRY_PASSWORD.encode(), bcrypt.gensalt()).decode()
     htpasswd.write_text(f"{REGISTRY_USER}:{hashed}\n", encoding="utf-8")
     run = subprocess.run(
-        ["docker", "run", "-d", "--name", name, "-p", f"{REGISTRY_A_PORT}:5000",
+        ["docker", "run", "-d", "--name", name,
+         "-p", f"127.0.0.1:{port}:5000",
          "-v", f"{htpasswd}:/auth/htpasswd:Z",
          "-e", "REGISTRY_AUTH=htpasswd",
          "-e", "REGISTRY_AUTH_HTPASSWD_REALM=rehearsal",
@@ -762,30 +833,35 @@ def quarantine_registry(session_dir: Path) -> dict:
     )
     if run.returncode != 0:
         pytest.skip(f"cannot start disposable registry: {run.stderr.strip()[:200]}")
-    _allow_insecure_disposable_registries()
-    _wait_registry(REGISTRY_A_PORT)
-    yield {"name": name, "registry": REGISTRY_A, "repository": QUARANTINE_REPOSITORY,
-           "username": REGISTRY_USER, "password": REGISTRY_PASSWORD}
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
-    INSECURE_CONF.unlink(missing_ok=True)
+    try:
+        conf = _session_registry_conf(session_dir, [port])
+        _wait_registry(port)
+        yield {"name": name, "registry": f"127.0.0.1:{port}",
+               "repository": QUARANTINE_REPOSITORY,
+               "username": REGISTRY_USER, "password": REGISTRY_PASSWORD,
+               "registry_conf": conf}
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
 
 
 @pytest.fixture(scope="session")
-def promotion_registry(session_dir: Path) -> dict:
+def promotion_registry(session_suffix: str, session_dir: Path) -> dict:
     """Disposable production-like registry (anonymous) for the promotion."""
-    name = "rehearsal-registry-b"
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    name = f"rehearsal-registry-b-{session_suffix}"
+    port = _free_loopback_port()
     run = subprocess.run(
-        ["docker", "run", "-d", "--name", name, "-p", f"{REGISTRY_B_PORT}:5000", "registry:2"],
+        ["docker", "run", "-d", "--name", name,
+         "-p", f"127.0.0.1:{port}:5000", "registry:2"],
         capture_output=True, text=True, timeout=300,
     )
     if run.returncode != 0:
         pytest.skip(f"cannot start disposable promotion registry: {run.stderr.strip()[:200]}")
-    _allow_insecure_disposable_registries()
-    _wait_registry(REGISTRY_B_PORT)
-    yield {"name": name, "registry": REGISTRY_B}
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
-    INSECURE_CONF.unlink(missing_ok=True)
+    try:
+        conf = _session_registry_conf(session_dir, [port])
+        _wait_registry(port)
+        yield {"name": name, "registry": f"127.0.0.1:{port}", "registry_conf": conf}
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
 
 
 def registry_catalog_digest(registry: str, repository: str, tag: str) -> str | None:

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""RED/GREEN fixtures for the workflow contract checker (8 problem families).
+"""RED/GREEN fixtures for the workflow contract checker.
 
-Runs in CI (plain python; no pytest dependency). Each family constructs a
-minimal workflow fixture in a temporary directory and asserts the checker's
-verdict: the seven malformed families MUST fail, the qualified workflow MUST
-pass.
+Covers all required problem families. Families 1-5 and 7-12 assert per-file
+rejections; family 6 asserts the checker's REPOSITORY-LEVEL decision
+(``main``): a second privileged workflow file is rejected there, and a
+writer-only repository passes. No fixture of this file is a substitute for
+the real repository scan performed by CI.
 """
 from __future__ import annotations
 
@@ -17,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_workflow_contracts as checker  # noqa: E402
 
 PRIVILEGED_JOB = """\
+on:
+  workflow_dispatch: {}
+
 jobs:
   quarantine-write:
     runs-on: ubuntu-24.04
@@ -58,6 +62,38 @@ jobs:
     steps:
       - run: echo build
 """,
+    "3b ungated job with contents: write (level check)": """\
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - run: echo build
+""",
+    "3c ungated job with actions: write": """\
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - run: echo build
+""",
+    "3d ungated job with inherited actions: write": """\
+permissions:
+  contents: read
+  actions: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo build
+""",
     "4 gated job WITHOUT the required package permission": f"""\
 jobs:
   quarantine-write:
@@ -79,6 +115,8 @@ jobs:
       - run: echo push
 """,
     "7 unpinned action reference": f"""\
+on: workflow_dispatch
+
 jobs:
   quarantine-write:
     runs-on: ubuntu-24.04
@@ -92,41 +130,63 @@ jobs:
       - run: echo push
 """,
     "8 valid qualified workflow": PRIVILEGED_JOB,
+    "9 disallowed trigger pull_request_target (scalar)": """\
+on: pull_request_target
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo build
+""",
+    "10 disallowed trigger in list form": """\
+on: [push, pull_request_target]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo build
+""",
+    "11 privileged workflow without workflow_dispatch": """\
+on:
+  push:
+    branches: ["main"]
+permissions:
+  contents: read
+jobs:
+  quarantine-write:
+    runs-on: ubuntu-24.04
+    environment: quarantine-writer
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    steps:
+      - run: echo push
+""",
+    "12 invalid permissions configuration": """\
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: escalated
+    steps:
+      - run: echo build
+""",
+    "13 GREEN: ungated packages: none grants no authority": """\
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: none
+    steps:
+      - run: echo build
+""",
 }
 
-
-def run_family(name: str, wf_text: str) -> None:
-    tmp = Path(tempfile.mkdtemp(prefix="wfcontract-"))
-    try:
-        (tmp / ".github" / "workflows").mkdir(parents=True)
-        target = tmp / ".github" / "workflows" / "quarantine-writer.yml"
-        target.write_text(wf_text)
-        privileged = checker.check_workflow(target)
-        if name.startswith("8"):
-            assert privileged == ["quarantine-write"], f"GREEN family failed: {privileged}"
-            print(f"  GREEN ok: {name}")
-        else:
-            raise AssertionError(f"RED family unexpectedly passed: {name}")
-    except checker.ContractError:
-        assert not name.startswith("8"), "GREEN family raised"
-        print(f"  RED ok: {name}")
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def main() -> int:
-    print("workflow contract fixtures:")
-    for name, text in FAMILIES.items():
-        run_family(name, text)
-    # family 6: an additional unauthorized workflow is detectable only at the
-    # repository level: two files, the second one carrying package authority.
-    tmp = Path(tempfile.mkdtemp(prefix="wfcontract-"))
-    try:
-        (tmp / ".github" / "workflows").mkdir(parents=True)
-        writer = tmp / ".github" / "workflows" / "quarantine-writer.yml"
-        writer.write_text(PRIVILEGED_JOB)
-        sneaky = tmp / ".github" / "workflows" / "sneaky.yml"
-        sneaky.write_text("""\
+SNEAKY = """\
 jobs:
   sneaky:
     runs-on: ubuntu-24.04
@@ -136,14 +196,57 @@ jobs:
       packages: write
     steps:
       - run: echo sneaky
-""")
-        privileged: list = []
-        for f in sorted((tmp / ".github" / "workflows").glob("*.yml")):
-            privileged.extend(checker.check_workflow(f))
-        assert privileged == ["quarantine-write", "sneaky"], privileged
-        print("  RED ok: 6 additional unauthorized workflow (repo-level detection)")
+"""
+
+
+def run_family(name: str, wf_text: str) -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="wfcontract-"))
+    try:
+        (tmp / ".github" / "workflows").mkdir(parents=True)
+        target = tmp / ".github" / "workflows" / "quarantine-writer.yml"
+        target.write_text(wf_text)
+        privileged = checker.check_workflow(target)
+        if name.startswith(("8", "13")):
+            assert privileged == [] or privileged == ["quarantine-write"], privileged
+            print(f"  GREEN ok: {name}")
+        else:
+            raise AssertionError(f"RED family unexpectedly passed: {name}")
+    except (checker.ContractError, ValueError) as err:
+        assert not name.startswith(("8", "13")), f"GREEN family raised: {name}: {err}"
+        print(f"  RED ok: {name}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_repo_level() -> None:
+    """Family 6 through the checker's repository-level entry point (main)."""
+    tmp = Path(tempfile.mkdtemp(prefix="wfcontract-"))
+    try:
+        workflows = tmp / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "quarantine-writer.yml").write_text(PRIVILEGED_JOB)
+        sneaky = workflows / "sneaky.yml"
+        sneaky.write_text(SNEAKY)
+        try:
+            checker.main(tmp)
+        except checker.ContractError:
+            print("  RED ok: 6 additional unauthorized workflow (repository-level main)")
+        else:
+            raise AssertionError("repository-level decision accepted two privileged workflows")
+        # writer-only repository must pass through the same entry point
+        sneaky.unlink()
+        rc = checker.main(tmp)
+        assert rc == 0, rc
+        print("  GREEN ok: writer-only repository passes main(base_dir)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main() -> int:
+    print("workflow contract fixtures:")
+    for name, text in FAMILIES.items():
+        run_family(name, text)
+    run_repo_level()
     print("all fixture families behave as required")
     return 0
 
