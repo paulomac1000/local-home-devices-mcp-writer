@@ -142,6 +142,11 @@ def provisioned_standards_src() -> Path:
         )
     pristine = subprocess.run(["git", "-C", str(src.parent), "status", "--porcelain"],
                               capture_output=True, text=True)
+    if pristine.returncode != 0:
+        raise RuntimeError(
+            f"git status failed in the materializer checkout: "
+            f"{pristine.stderr.strip()[:120]}"
+        )
     if pristine.stdout.strip():
         raise RuntimeError(
             "materializer checkout is dirty; the pinned authority must be "
@@ -655,20 +660,86 @@ DECLARED_WRITER_REVISION = os.environ.get(
 
 
 def assert_declared_writer_coordinates(publish: dict) -> None:
-    """The publisher YAML must declare the expected qualified writer pair."""
-    for job in (publish.get("jobs") or {}).values():
+    """The QUALIFIED PUBLISHER workflow must declare the expected writer pair
+    in the right steps, consistently.
+
+    Contract (dispatch-only publisher):
+      * the dispatch step declares WRITER_REPOSITORY, WRITER_WORKFLOW,
+        WRITER_REF and WRITER_REVISION with the exact expected values;
+      * the receipt-verification step declares WRITER_REPOSITORY,
+        WRITER_WORKFLOW and WRITER_REVISION (it does not use WRITER_REF, so
+        requiring it there would be a false constraint);
+      * missing declarations, a wrong subject, an empty configuration,
+        an inconsistent pin or cross-step discrepancies all fail;
+      * synthetic rehearsal overrides never substitute this static check.
+    """
+    expected_repo = os.environ.get(
+        "REHEARSAL_DECLARED_WRITER_REPOSITORY",
+        "paulomac1000/local-home-devices-mcp-writer",
+    )
+    # provisioning is read at CALL time: the pre-sync contract declares the
+    # historical writer-v2 pair; after the LHD sync the runner provisions the
+    # new writer-v3 pair without any code change
+    expected_ref = os.environ.get("REHEARSAL_DECLARED_WRITER_REF", DECLARED_WRITER_REF)
+    expected_revision = os.environ.get(
+        "REHEARSAL_DECLARED_WRITER_REVISION", DECLARED_WRITER_REVISION
+    )
+    expected_workflow = "quarantine-writer.yml"
+    found = []
+    for job_name, job in (publish.get("jobs") or {}).items():
         for step in job.get("steps", []):
-            env = step.get("env") or {}
-            if "WRITER_REVISION" in env:
-                ref = env.get("WRITER_REF")
-                revision = env.get("WRITER_REVISION")
-                if revision != DECLARED_WRITER_REVISION or ref != DECLARED_WRITER_REF:
-                    raise AssertionError(
-                        "declared writer coordinates drifted: "
-                        f"YAML declares {ref}@{str(revision)[:12]}, contract "
-                        f"expects {DECLARED_WRITER_REF}@"
-                        f"{DECLARED_WRITER_REVISION[:12]}"
-                    )
+            env = step.get("env")
+            if isinstance(env, dict) and "WRITER_REVISION" in env:
+                found.append((job_name, str(step.get("name", "")), env))
+    if not found:
+        raise AssertionError(
+            "the publisher declares no WRITER_REVISION anywhere: the writer "
+            "coordinates are unverifiable (a removed declaration must fail)"
+        )
+    dispatch = [f for f in found if "Dispatch" in f[1]]
+    receipt = [f for f in found if "receipt" in f[1].lower() or "Wait for" in f[1]]
+    if not dispatch:
+        raise AssertionError(
+            "no dispatch step declares WRITER_REVISION: found in steps "
+            f"{[f[1] for f in found]}"
+        )
+    if not receipt:
+        raise AssertionError(
+            "the receipt-verification step does not declare WRITER_REVISION"
+        )
+    revisions = {env.get("WRITER_REVISION") for _, _, env in found}
+    refs = {env.get("WRITER_REF") for _, _, env in found if "WRITER_REF" in env}
+    if len(revisions) != 1:
+        raise AssertionError(f"cross-step revision discrepancy: {revisions}")
+    if len(refs) > 1:
+        raise AssertionError(f"cross-step ref discrepancy: {refs}")
+    for job_name, step_name, env in found:
+        repo = env.get("WRITER_REPOSITORY")
+        workflow = env.get("WRITER_WORKFLOW")
+        revision = env.get("WRITER_REVISION")
+        if repo != expected_repo:
+            raise AssertionError(
+                f"{step_name}: declared WRITER_REPOSITORY {repo!r} != "
+                f"expected {expected_repo!r}"
+            )
+        if workflow != expected_workflow:
+            raise AssertionError(
+                f"{step_name}: declared WRITER_WORKFLOW {workflow!r} != "
+                f"expected {expected_workflow!r}"
+            )
+        if revision != expected_revision:
+            raise AssertionError(
+                f"{step_name}: declared WRITER_REVISION "
+                f"{str(revision)[:12]!r} != expected "
+                f"{expected_revision[:12]!r}"
+            )
+    for _, step_name, env in dispatch:
+        if env.get("WRITER_REF") != expected_ref:
+            raise AssertionError(
+                f"{step_name}: declared WRITER_REF "
+                f"{env.get('WRITER_REF')!r} != expected "
+                f"{expected_ref!r}"
+            )
 
 
 def assert_writer_revision_provisioned() -> str:

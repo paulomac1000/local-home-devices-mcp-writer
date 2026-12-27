@@ -235,7 +235,10 @@ def test_full_positive_path_rehearsal(
     standards_src: Path,
 ) -> None:
     wf = writer_workflow()
-    assert_declared_writer_coordinates(wf)
+    publish = publish_workflow()
+    # the DECLARED writer coordinates are a property of the qualified
+    # PUBLISHER workflow, not of the writer workflow under rehearsal
+    assert_declared_writer_coordinates(publish)
     job = JobRunner(writer_workdir, path_prepend=[provider_dir], cwd=REPO_ROOT)
     rehearsal_flag = {"WRITER_REHEARSAL_TARGET": "1"}
 
@@ -258,8 +261,7 @@ def test_full_positive_path_rehearsal(
         f"revision {WRITER_PIN[:12]}; run the rehearsal from an exact "
         "detached checkout of the qualified writer"
     )
-    pristine = subprocess.run(["git", "status", "--porcelain"],
-                              cwd=REPO_ROOT, capture_output=True, text=True)
+    assert pristine.returncode == 0, pristine.stderr
     assert not pristine.stdout.strip(), (
         "writer checkout is dirty; a qualified rehearsal requires pristine "
         f"source: {pristine.stdout[:200]}"

@@ -56,6 +56,17 @@ pristine checkout of the writer revision under test.
 
        export REHEARSAL_WRITER_REVISION=$(git -C <writer checkout> rev-parse HEAD)
 
+5. **Candidate publisher revision and declared writer coordinates**:
+
+       export REHEARSAL_PUBLISHER_REVISION=$(git -C <lhd-checkout> rev-parse HEAD)
+       # PRE writer-v3 sync the publisher declares the historical pair:
+       export REHEARSAL_DECLARED_WRITER_REF=writer-v2
+       export REHEARSAL_DECLARED_WRITER_REVISION=081910a6351471eb59b05906738298c22e703e3d
+       # AFTER the LHD sync, provision the NEW qualified pair instead
+       # (never a future SHA embedded in code):
+       # export REHEARSAL_DECLARED_WRITER_REF=writer-v3
+       # export REHEARSAL_DECLARED_WRITER_REVISION=<new-peeled-sha>
+
 ## Run
 
     cd <writer checkout>
