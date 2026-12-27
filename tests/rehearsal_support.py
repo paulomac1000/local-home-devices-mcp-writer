@@ -95,6 +95,12 @@ def provisioned_publisher() -> Path:
         )
     pristine = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"],
                               capture_output=True, text=True)
+    if pristine.returncode != 0:
+        raise RuntimeError(
+            "git status failed in the publisher checkout; a non-zero "
+            "returncode with empty stdout is NOT proof of a pristine tree: "
+            f"{pristine.stderr.strip()[:200]}"
+        )
     if pristine.stdout.strip():
         raise RuntimeError(
             "publisher checkout is dirty; source qualification requires a "
@@ -740,6 +746,52 @@ def assert_declared_writer_coordinates(publish: dict) -> None:
                 f"{env.get('WRITER_REF')!r} != expected "
                 f"{expected_ref!r}"
             )
+
+
+def assert_detached_writer_checkout(repo: Path, revision: str) -> None:
+    """Verify the writer checkout is a DETACHED exact revision, pristine.
+
+    git symbolic-ref -q exits 1 when HEAD is detached (the expected outcome)
+    and 0 when HEAD is on a branch. Any OTHER exit code is a git execution
+    error and must never be accepted as evidence of detachment.
+    """
+    head = subprocess.run(["git", "rev-parse", "HEAD"],
+                          cwd=repo, capture_output=True, text=True)
+    if head.returncode != 0:
+        raise AssertionError(f"git rev-parse failed: {head.stderr.strip()[:200]}")
+    if head.stdout.strip() != revision:
+        raise AssertionError(
+            f"checkout HEAD {head.stdout.strip()[:12]} != the provisioned "
+            f"revision {revision[:12]}; run the rehearsal from an exact "
+            "detached checkout of the qualified writer"
+        )
+    symbolic = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"],
+                              cwd=repo, capture_output=True, text=True)
+    if symbolic.returncode == 1:
+        pass  # expected: HEAD is detached
+    elif symbolic.returncode == 0:
+        raise AssertionError(
+            "the writer checkout must be a DETACHED exact revision, not a "
+            f"branch: {symbolic.stdout.strip()} would move with future commits"
+        )
+    else:
+        raise AssertionError(
+            "git symbolic-ref failed (exit "
+            f"{symbolic.returncode}); an execution error is NOT evidence of "
+            f"detachment: {symbolic.stderr.strip()[:200]}"
+        )
+    pristine = subprocess.run(["git", "status", "--porcelain"],
+                              cwd=repo, capture_output=True, text=True)
+    if pristine.returncode != 0:
+        raise AssertionError(
+            "git status failed; a non-zero returncode with empty stdout is "
+            f"NOT proof of a pristine tree: {pristine.stderr.strip()[:200]}"
+        )
+    if pristine.stdout.strip():
+        raise AssertionError(
+            "writer checkout is dirty; a qualified rehearsal requires "
+            f"pristine source: {pristine.stdout[:200]}"
+        )
 
 
 def assert_writer_revision_provisioned() -> str:

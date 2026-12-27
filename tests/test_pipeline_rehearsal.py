@@ -24,6 +24,7 @@ import yaml
 
 from rehearsal_support import (
     assert_declared_writer_coordinates,
+    assert_detached_writer_checkout,
     assert_writer_revision_provisioned,
     provisioned_publisher,
     PRODUCTION_REPOSITORY,
@@ -247,27 +248,7 @@ def test_full_positive_path_rehearsal(
     # workflow bytes identical to that revision. An ancestry check alone would
     # not prove exact source identity.
     assert_writer_revision_provisioned()
-    head = subprocess.run(["git", "rev-parse", "HEAD"],
-                          cwd=REPO_ROOT, capture_output=True, text=True)
-    assert head.returncode == 0, head.stderr
-    detached = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"],
-                              cwd=REPO_ROOT, capture_output=True, text=True)
-    assert detached.returncode != 0, (
-        "the writer checkout must be a DETACHED exact revision, not a branch: "
-        f"{detached.stdout.strip()} would move with future commits"
-    )
-    assert head.stdout.strip() == WRITER_PIN, (
-        f"checkout HEAD {head.stdout.strip()[:12]} != the provisioned "
-        f"revision {WRITER_PIN[:12]}; run the rehearsal from an exact "
-        "detached checkout of the qualified writer"
-    )
-    pristine = subprocess.run(["git", "status", "--porcelain"],
-                              cwd=REPO_ROOT, capture_output=True, text=True)
-    assert pristine.returncode == 0, pristine.stderr
-    assert not pristine.stdout.strip(), (
-        "writer checkout is dirty; a qualified rehearsal requires pristine "
-        f"source: {pristine.stdout[:200]}"
-    )
+    assert_detached_writer_checkout(REPO_ROOT, WRITER_PIN)
     pinned_workflow = subprocess.run(
         ["git", "show", f"{WRITER_PIN}:.github/workflows/quarantine-writer.yml"],
         cwd=REPO_ROOT, capture_output=True, text=True,
