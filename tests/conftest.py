@@ -14,6 +14,11 @@ def session_dir(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
+def session_suffix():
+    return rehearsal_support.session_suffix.__wrapped__()
+
+
+@pytest.fixture(scope="session")
 def candidate_zip(session_dir):
     return rehearsal_support.candidate_zip.__wrapped__(session_dir)
 
@@ -24,10 +29,15 @@ def candidate_metadata(candidate_zip):
 
 
 @pytest.fixture(scope="session")
-def quarantine_registry(session_dir):
-    yield from rehearsal_support.quarantine_registry.__wrapped__(session_dir)
+def quarantine_registry(session_suffix, session_dir):
+    yield from rehearsal_support.quarantine_registry.__wrapped__(session_suffix, session_dir)
 
 
 @pytest.fixture(scope="session")
-def promotion_registry(session_dir):
-    yield from rehearsal_support.promotion_registry.__wrapped__(session_dir)
+def promotion_registry(session_suffix, session_dir):
+    yield from rehearsal_support.promotion_registry.__wrapped__(session_suffix, session_dir)
+
+
+@pytest.fixture(scope="session")
+def foreign_image(session_suffix, session_dir):
+    yield from rehearsal_support.foreign_image.__wrapped__(session_suffix, session_dir)

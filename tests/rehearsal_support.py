@@ -776,6 +776,25 @@ def _free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _wait_registry(port: int) -> None:
+    import urllib.error
+    import urllib.request
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v2/", timeout=2) as response:
+                if response.status == 200:
+                    return
+        except urllib.error.HTTPError as error:
+            if error.code == 401:
+                return
+            time.sleep(0.5)
+        except Exception:
+            time.sleep(0.5)
+    raise RuntimeError(f"registry on port {port} did not become ready")
+
+
 @pytest.fixture(scope="session")
 def session_suffix() -> str:
     """Unique per pytest session: parallel sessions never share resources."""

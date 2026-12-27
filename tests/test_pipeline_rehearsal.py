@@ -23,6 +23,7 @@ import pytest
 import yaml
 
 from rehearsal_support import (
+    assert_writer_revision_provisioned,
     provisioned_publisher,
     PRODUCTION_REPOSITORY,
     QUARANTINE_REPOSITORY,
@@ -580,7 +581,8 @@ def test_authorization_failure_is_unobservable(
 
 
 def test_registry_conflict_refused_before_mutation(
-    provider_dir: Path, tmp_path: Path, synth: dict, quarantine_registry: dict, promotion_registry: dict,
+    provider_dir: Path, tmp_path: Path, synth: dict, quarantine_registry: dict,
+    promotion_registry: dict, foreign_image: str,
 ) -> None:
     wf = writer_workflow()
     rev = "b" * 40
@@ -591,6 +593,9 @@ def test_registry_conflict_refused_before_mutation(
     write_provider(provider_dir, artifact_digest=synth["zip_digest"])
     env = {**base_inputs(synth["content_digest"]), "REVISION": rev, "GH_TOKEN": "x",
            "WRITER_REHEARSAL_TARGET": "1",
+           "WRITER_REGISTRY": quarantine_registry["registry"],
+           "QUARANTINE_ACTOR": quarantine_registry["username"],
+           "QUARANTINE_PASSWORD": quarantine_registry["password"],
            "MOCK_PROVIDER_STORE": str(provider_store_path(provider_dir)),
            "MOCK_GH_LOG": str(provider_dir / "mock-gh.log")}
     for name in ("Validate dispatch input formats",
@@ -820,6 +825,9 @@ def test_idempotent_retry_skips_second_push(
     write_provider(provider_dir, artifact_digest=synth["zip_digest"])
     env = {**base_inputs(synth["content_digest"]), "REVISION": rev, "GH_TOKEN": "x",
            "WRITER_REHEARSAL_TARGET": "1",
+           "WRITER_REGISTRY": quarantine_registry["registry"],
+           "QUARANTINE_ACTOR": quarantine_registry["username"],
+           "QUARANTINE_PASSWORD": quarantine_registry["password"],
            "MOCK_PROVIDER_STORE": str(provider_store_path(provider_dir)),
            "MOCK_GH_LOG": str(provider_dir / "mock-gh.log")}
     seed_placed_from_zip(workdir, synth["zip_path"])
