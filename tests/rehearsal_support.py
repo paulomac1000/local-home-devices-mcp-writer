@@ -23,7 +23,6 @@ import hashlib
 import json
 import os
 import shutil
-import socket
 import subprocess
 import time
 import uuid
@@ -58,6 +57,14 @@ MATERIALIZER_AUTHORITY = os.environ.get(
 
 
 def provisioned_publisher() -> Path:
+    """Resolve and fully qualify the candidate publisher source.
+
+    The caller provisions BOTH the checkout path (LHD_PUBLISH_YML) and the
+    exact expected revision (REHEARSAL_PUBLISHER_REVISION). The checkout must
+    be at that revision with a pristine tree, and the publisher file bytes
+    must be identical to that revision's committed bytes — a file on disk
+    alone proves nothing about source identity.
+    """
     value = os.environ.get("LHD_PUBLISH_YML", "").strip()
     if not value:
         raise RuntimeError(
@@ -67,6 +74,48 @@ def provisioned_publisher() -> Path:
     path = Path(value)
     if not path.is_file():
         raise RuntimeError(f"LHD_PUBLISH_YML does not exist: {path}")
+    expected_revision = os.environ.get("REHEARSAL_PUBLISHER_REVISION", "").strip()
+    if len(expected_revision) != 40 or any(
+        c not in "0123456789abcdef" for c in expected_revision
+    ):
+        raise AssertionError(
+            "REHEARSAL_PUBLISHER_REVISION must be provisioned as the exact "
+            "40-hex candidate revision the publisher is qualified against "
+            "(tests/REHEARSAL_SETUP.md)"
+        )
+    repo = path.resolve().parents[2]
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, text=True)
+    if head.returncode != 0:
+        raise RuntimeError(f"LHD_PUBLISH_YML is not inside a git checkout: {repo}")
+    if head.stdout.strip() != expected_revision:
+        raise RuntimeError(
+            f"publisher checkout HEAD {head.stdout.strip()[:12]} != the "
+            f"provisioned revision {expected_revision[:12]}"
+        )
+    pristine = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"],
+                              capture_output=True, text=True)
+    if pristine.stdout.strip():
+        raise RuntimeError(
+            "publisher checkout is dirty; source qualification requires a "
+            f"pristine tree: {pristine.stdout[:200]}"
+        )
+    committed = subprocess.run(
+        ["git", "-C", str(repo), "show",
+         f"{expected_revision}:.github/workflows/publish.yml"],
+        capture_output=True, text=True,
+    )
+    if committed.returncode != 0:
+        raise RuntimeError(
+            f"the provisioned revision does not contain publish.yml: "
+            f"{committed.stderr.strip()[:120]}"
+        )
+    if committed.stdout != path.read_text(encoding="utf-8"):
+        raise RuntimeError(
+            "publish.yml on disk differs from the provisioned revision's "
+            "committed bytes; the rehearsal would qualify different source "
+            "than it verifies"
+        )
     return path
 
 
@@ -90,6 +139,13 @@ def provisioned_standards_src() -> Path:
         raise RuntimeError(
             f"materializer checkout at {head.stdout.strip()[:12]} "
             f"!= pinned authority {MATERIALIZER_AUTHORITY[:12]} ({src.parent})"
+        )
+    pristine = subprocess.run(["git", "-C", str(src.parent), "status", "--porcelain"],
+                              capture_output=True, text=True)
+    if pristine.stdout.strip():
+        raise RuntimeError(
+            "materializer checkout is dirty; the pinned authority must be "
+            f"pristine: {pristine.stdout[:200]}"
         )
     return src
 
@@ -586,6 +642,33 @@ def write_provider(
 # REHEARSAL_WRITER_REVISION (embedding a future commit SHA inside its own
 # source would be self-referential and unverifiable).
 WRITER_PIN = os.environ.get("REHEARSAL_WRITER_REVISION", "").strip()
+# The DECLARED writer coordinates in the candidate publisher YAML are a
+# separate contract point from the synthetic rehearsal override: before the
+# writer-v3 integration the publisher must still declare the historical
+# qualified writer-v2 pair; after the PR #54 sync it must declare the new
+# exact qualified pair. The rehearsal asserts whichever pair is provisioned.
+DECLARED_WRITER_REF = os.environ.get("REHEARSAL_DECLARED_WRITER_REF", "writer-v2")
+DECLARED_WRITER_REVISION = os.environ.get(
+    "REHEARSAL_DECLARED_WRITER_REVISION",
+    "081910a6351471eb59b05906738298c22e703e3d",
+)
+
+
+def assert_declared_writer_coordinates(publish: dict) -> None:
+    """The publisher YAML must declare the expected qualified writer pair."""
+    for job in (publish.get("jobs") or {}).values():
+        for step in job.get("steps", []):
+            env = step.get("env") or {}
+            if "WRITER_REVISION" in env:
+                ref = env.get("WRITER_REF")
+                revision = env.get("WRITER_REVISION")
+                if revision != DECLARED_WRITER_REVISION or ref != DECLARED_WRITER_REF:
+                    raise AssertionError(
+                        "declared writer coordinates drifted: "
+                        f"YAML declares {ref}@{str(revision)[:12]}, contract "
+                        f"expects {DECLARED_WRITER_REF}@"
+                        f"{DECLARED_WRITER_REVISION[:12]}"
+                    )
 
 
 def assert_writer_revision_provisioned() -> str:
@@ -786,15 +869,37 @@ def _register_session_ports(state: dict, ports: list[int]) -> Path:
 
 
 
-def _remove_session_dropin(conf: Path | None) -> None:
-    if conf is not None and conf.exists():
-        conf.unlink()
+def _remove_session_dropin(conf: Path | None, expected_content: str | None = None) -> None:
+    """Remove the session drop-in ONLY if it still holds the session's bytes.
+
+    A file that was replaced or edited after this session wrote it no longer
+    belongs to the session and is left on disk untouched.
+    """
+    if conf is None or not conf.exists():
+        return
+    if expected_content is not None:
+        current = conf.read_text(encoding="utf-8", errors="replace")
+        if current != expected_content:
+            return  # ownership lost: someone else owns the file now
+    conf.unlink()
 
 
-def _free_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _allocated_loopback_port(container: str) -> int:
+    """Read the loopback host port the docker runtime actually allocated.
+
+    ``docker run -p 127.0.0.1::5000`` atomically binds an ephemeral host port
+    at container start, so the free-port probe (which releases its socket
+    before docker runs and therefore proves nothing about collisions) is not
+    needed.
+    """
+    result = docker("port", container, "5000")
+    loopback = []
+    for line in result.stdout.splitlines():
+        host, _, port = line.rpartition(":")
+        if host.strip() in ("127.0.0.1", "localhost"):
+            loopback.append(int(port))
+    assert loopback, f"registry {container} is not exposed on loopback only"
+    return loopback[0]
 
 
 def _wait_registry(port: int) -> None:
@@ -825,11 +930,11 @@ def _session_suffix_value() -> str:
 def session_dropin_state(session_suffix) -> dict:
     """One drop-in file per session covering all registry ports; removed at
     session teardown (parallel sessions keep their own files)."""
-    state = {"suffix": session_suffix, "path": None, "ports": []}
+    state = {"suffix": session_suffix, "path": None, "ports": [], "content": ""}
     try:
         yield state
     finally:
-        _remove_session_dropin(state["path"])
+        _remove_session_dropin(state["path"], state["content"])
 
 
 @pytest.fixture(scope="session")
@@ -862,7 +967,6 @@ def quarantine_registry(session_dropin_state: dict, session_dir: Path) -> dict:
     """
     session_suffix = session_dropin_state["suffix"]
     name = f"rehearsal-registry-a-{session_suffix}"
-    port = _free_loopback_port()
     auth_dir = session_dir / "registries" / "a-auth"
     auth_dir.mkdir(parents=True, exist_ok=True)
     htpasswd = auth_dir / "htpasswd"
@@ -874,7 +978,7 @@ def quarantine_registry(session_dropin_state: dict, session_dir: Path) -> dict:
     htpasswd.write_text(f"{REGISTRY_USER}:{hashed}\n", encoding="utf-8")
     run = subprocess.run(
         ["docker", "run", "-d", "--name", name,
-         "-p", f"127.0.0.1:{port}:5000",
+         "-p", "127.0.0.1::5000",
          "-v", f"{htpasswd}:/auth/htpasswd:Z",
          "-e", "REGISTRY_AUTH=htpasswd",
          "-e", "REGISTRY_AUTH_HTPASSWD_REALM=rehearsal",
@@ -886,6 +990,7 @@ def quarantine_registry(session_dropin_state: dict, session_dir: Path) -> dict:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
         pytest.skip(f"cannot start disposable registry: {run.stderr.strip()[:200]}")
     try:
+        port = _allocated_loopback_port(name)
         dropin = _register_session_ports(session_dropin_state, [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}",
@@ -901,16 +1006,16 @@ def promotion_registry(session_dropin_state: dict, session_dir: Path) -> dict:
     """Disposable production-like registry (anonymous) for the promotion."""
     session_suffix = session_dropin_state["suffix"]
     name = f"rehearsal-registry-b-{session_suffix}"
-    port = _free_loopback_port()
     run = subprocess.run(
         ["docker", "run", "-d", "--name", name,
-         "-p", f"127.0.0.1:{port}:5000", "registry:2"],
+         "-p", "127.0.0.1::5000", "registry:2"],
         capture_output=True, text=True, timeout=300,
     )
     if run.returncode != 0:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
         pytest.skip(f"cannot start disposable promotion registry: {run.stderr.strip()[:200]}")
     try:
+        port = _allocated_loopback_port(name)
         dropin = _register_session_ports(session_dropin_state, [port])
         _wait_registry(port)
         yield {"name": name, "registry": f"127.0.0.1:{port}", "registry_dropin": dropin}

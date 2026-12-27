@@ -11,9 +11,13 @@ pristine checkout of the writer revision under test.
 - Python 3.11+ with `pytest`, `yaml` (PyYAML), `bcrypt`
   (`python -m pip install pytest pyyaml bcrypt`)
 - `docker` and `skopeo` on PATH (Docker treats 127.0.0.1 registries as
-  insecure by default; skopeo receives a session-scoped registry drop-in
-  installed by the harness under the standard conf.d directory — the user's
+  insecure by default; skopeo receives a session-scoped insecure-registry
+  drop-in that the harness installs under the standard conf.d directory with
+  a random 10-hex session suffix. The file is removed at session teardown
+  only if its content is still exactly what the session wrote; the user's
   own registry configuration files are never read, written or removed)
+- `CONTAINERS_REGISTRIES_CONF` is additionally exported into the executed
+  step environments pointing at the same drop-in for tools that honor it
 - GitHub CLI (`gh`) authenticated for the candidate repository: on a cold
   cache the fixture downloads the real image artifact with
   `gh run download`; `gh` must be able to read Actions artifacts of

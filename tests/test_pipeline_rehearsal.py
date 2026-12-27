@@ -23,6 +23,7 @@ import pytest
 import yaml
 
 from rehearsal_support import (
+    assert_declared_writer_coordinates,
     assert_writer_revision_provisioned,
     provisioned_publisher,
     PRODUCTION_REPOSITORY,
@@ -234,6 +235,7 @@ def test_full_positive_path_rehearsal(
     standards_src: Path,
 ) -> None:
     wf = writer_workflow()
+    assert_declared_writer_coordinates(wf)
     job = JobRunner(writer_workdir, path_prepend=[provider_dir], cwd=REPO_ROOT)
     rehearsal_flag = {"WRITER_REHEARSAL_TARGET": "1"}
 
@@ -244,6 +246,13 @@ def test_full_positive_path_rehearsal(
     assert_writer_revision_provisioned()
     head = subprocess.run(["git", "rev-parse", "HEAD"],
                           cwd=REPO_ROOT, capture_output=True, text=True)
+    assert head.returncode == 0, head.stderr
+    detached = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"],
+                              cwd=REPO_ROOT, capture_output=True, text=True)
+    assert detached.returncode != 0, (
+        "the writer checkout must be a DETACHED exact revision, not a branch: "
+        f"{detached.stdout.strip()} would move with future commits"
+    )
     assert head.stdout.strip() == WRITER_PIN, (
         f"checkout HEAD {head.stdout.strip()[:12]} != the provisioned "
         f"revision {WRITER_PIN[:12]}; run the rehearsal from an exact "

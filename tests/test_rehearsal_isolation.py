@@ -1,14 +1,14 @@
 """Isolation regressions for the rehearsal fixtures.
 
-Everything happens inside a TEMPORARY HOME directory (monkeypatched HOME), so
+Everything runs inside a TEMPORARY HOME directory (monkeypatched HOME), so
 the user's real registry configuration can never be touched. Proves that:
   1. a pre-existing user drop-in outside the harness namespace stays
      byte-identical across the session fixture lifecycle;
-  2. the installer refuses to take a session name that is already taken,
-     instead of overwriting it;
-  3. sequential sessions get distinct container names, distinct loopback
-     ports and distinct drop-in files, and both drop-ins exist while both
-     lifecycles are active;
+  2. the installer refuses a session name that is already taken by a foreign
+     file, instead of overwriting it;
+  3. sequential sessions get distinct container names, distinct runtime-
+     allocated loopback ports and distinct drop-in files, and both drop-ins
+     exist while both lifecycles are active;
   4. a readiness failure still removes the session's own container and
      drop-in (cleanup runs even when yield is never reached).
 """
@@ -44,20 +44,27 @@ class TestRegistryIsolation:
     def _digest(self, path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def _run_registry(self, name: str, port: int) -> None:
-        run = subprocess.run(
-            ["docker", "run", "-d", "--name", name,
-             "-p", f"127.0.0.1:{port}:5000", "registry:2"],
-            capture_output=True, text=True, timeout=300,
-        )
-        assert run.returncode == 0, run.stderr[:200]
-
     def _owned_cleanup(self, names: list[str], dropins: list[Path]) -> None:
         for name in names:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         for dropin in dropins:
             if dropin.exists():
                 dropin.unlink()
+
+    def _run_registry(self, name: str) -> int:
+        """Start a registry with a runtime-allocated loopback port."""
+        run = subprocess.run(
+            ["docker", "run", "-d", "--name", name,
+             "-p", "127.0.0.1::5000", "registry:2"],
+            capture_output=True, text=True, timeout=300,
+        )
+        assert run.returncode == 0, run.stderr[:200]
+        listing = subprocess.run(["docker", "port", name, "5000"],
+                                 capture_output=True, text=True).stdout
+        ports = [int(line.rpartition(":")[2]) for line in listing.splitlines()
+                 if line.rpartition(":")[0].strip() in ("127.0.0.1", "localhost")]
+        assert ports, f"no loopback binding: {listing!r}"
+        return ports[0]
 
     def test_user_dropin_untouched_by_fixture_lifecycle(
         self, session_suffix: str
@@ -69,25 +76,23 @@ class TestRegistryIsolation:
         before = self._digest(user_file)
         harness_file = self.conf_dir / f"zz-rehearsal-{session_suffix}.conf"
         assert not harness_file.exists()
+        pre_existing = self.conf_dir / f"zz-rehearsal-{session_suffix}.conf"
         try:
-            state = {"suffix": session_suffix, "path": None, "ports": []}
+            state = {"suffix": session_suffix, "path": None, "ports": [], "content": ""}
             dropin = rehearsal_support._register_session_ports(state, [15997])
             assert dropin.exists()
             assert self._digest(user_file) == before, "the user drop-in was modified"
             # a PRE-EXISTING file under the session's name is refused, never
-            # overwritten (re-registering the session's own file is a legal
+            # overwritten (re-registering the session's own bytes is a legal
             # port merge, not a conflict)
-            pre_existing = self.conf_dir / f"zz-rehearsal-{session_suffix}.conf"
-            pre_existing.unlink()
+            pre_existing.unlink(missing_ok=True)
             pre_existing.write_text("# someone else's file\n", encoding="utf-8")
             try:
                 rehearsal_support._register_session_ports(state, [15996])
                 raise AssertionError("setup must refuse a pre-existing foreign file")
             except RuntimeError:
                 pass
-            assert pre_existing.read_text() == "# someone else's file\n", (
-                "the foreign file content must stay untouched"
-            )
+            assert pre_existing.read_text() == "# someone else's file\n"
             assert self._digest(user_file) == before
         finally:
             rehearsal_support._remove_session_dropin(harness_file)
@@ -96,7 +101,7 @@ class TestRegistryIsolation:
         assert not harness_file.exists()
 
     def test_sequential_sessions_get_unique_resources(
-        self, session_suffix: str, monkeypatch: pytest.MonkeyPatch
+        self, session_suffix: str
     ) -> None:
         names: list[str] = []
         ports: list[int] = []
@@ -104,29 +109,24 @@ class TestRegistryIsolation:
         try:
             for index in range(2):
                 suffix = f"{session_suffix}seq{index}"
-                state = {"suffix": suffix, "path": None, "ports": []}
-                # a constant session-suffix implementation would collide here;
-                # each lifecycle owns a distinct name, port and drop-in
+                state = {"suffix": suffix, "path": None, "ports": [], "content": ""}
                 (self.conf_dir / f"zz-rehearsal-{suffix}.conf").unlink(missing_ok=True)
                 name = f"rehearsal-registry-b-{suffix}"
-                port = rehearsal_support._free_loopback_port()
-                self._run_registry(name, port)
+                port = self._run_registry(name)
                 names.append(name)
                 ports.append(port)
                 dropin = rehearsal_support._register_session_ports(state, [port])
                 dropins.append(dropin)
                 rehearsal_support._wait_registry(port)
-            # both lifecycles active at the same time: distinct identities and
-            # both drop-ins present BEFORE any teardown
-            port_readbacks = []
-            for name in names:
+            # both lifecycles active at the same time: real container port
+            # bindings differ, and both drop-in files exist before teardown
+            for name, port in zip(names, ports):
                 listing = subprocess.run(["docker", "port", name, "5000"],
                                          capture_output=True, text=True).stdout
-                port_readbacks.append(listing.strip())
-                assert f"127.0.0.1" in listing
+                assert f"127.0.0.1:{port}" in listing
+            assert len(set(ports)) == 2, "runtime ports must be session-unique"
             assert len(set(dropins)) == 2
             assert all(d.exists() for d in dropins)
-            assert len(set(ports)) == 2, "ports must be session-unique"
         finally:
             self._owned_cleanup(names, dropins)
         assert len(set(ports)) == 2
@@ -138,13 +138,13 @@ class TestRegistryIsolation:
     ) -> None:
         suffix = f"{session_suffix}rdy"
         (self.conf_dir / f"zz-rehearsal-{suffix}.conf").unlink(missing_ok=True)
-        name = f"rehearsal-registry-c-{suffix}"
-        self._run_registry(name, rehearsal_support._free_loopback_port())
+        owned = f"rehearsal-registry-c-{suffix}"
+        self._run_registry(owned)
         monkeypatch.setattr(
             rehearsal_support, "_wait_registry",
             lambda _: (_ for _ in ()).throw(RuntimeError("readiness timeout")),
         )
-        state = {"suffix": suffix, "path": None, "ports": []}
+        state = {"suffix": suffix, "path": None, "ports": [], "content": ""}
         generator = rehearsal_support.promotion_registry.__wrapped__(
             state, Path("/tmp/rehearsal-isolation-session")
         )
@@ -152,17 +152,18 @@ class TestRegistryIsolation:
             with pytest.raises(RuntimeError, match="readiness timeout"):
                 next(generator)
         finally:
-            # every owned resource is released here, even when the expected
-            # failure changes: the generator's container and drop-in, and the
-            # test's own registry container
+            # release every owned resource even when the expected failure
+            # changes: the generator's container and drop-in, and the test's
+            # own registry container
             generator.close()
-            rehearsal_support._remove_session_dropin(state["path"])
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            rehearsal_support._remove_session_dropin(
+                state["path"], state["content"])
+            subprocess.run(["docker", "rm", "-f", owned], capture_output=True)
         listing = subprocess.run(
             ["docker", "ps", "-a", "--format", "{{.Names}}", "--filter",
-             f"name=rehearsal-registry-c-{suffix}"],
+             f"name={owned}"],
             capture_output=True, text=True,
         )
         assert listing.returncode == 0
         assert not listing.stdout.strip(), listing.stdout
-        assert not state["path"].exists() or not Path(state["path"]).exists()
+        assert not (self.conf_dir / f"zz-rehearsal-{suffix}.conf").exists()

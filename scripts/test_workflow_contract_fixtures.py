@@ -132,6 +132,14 @@ jobs:
       - run: echo push
 """,
     "8 valid qualified workflow": PRIVILEGED_JOB,
+    "8b GREEN: dispatch-only scalar form": """\
+on: workflow_dispatch
+
+""" + PRIVILEGED_JOB.split("\n\n", 1)[1],
+    "8c GREEN: dispatch-only list form": """\
+on: [workflow_dispatch]
+
+""" + PRIVILEGED_JOB.split("\n\n", 1)[1],
     "9 disallowed trigger pull_request_target (scalar)": """\
 on: pull_request_target
 jobs:
@@ -145,6 +153,69 @@ on: [push, pull_request_target]
 jobs:
   build:
     runs-on: ubuntu-24.04
+    steps:
+      - run: echo build
+""",
+    "15 RED: dispatch + push combined": """\
+on:
+  workflow_dispatch: {}
+  push:
+    branches: ["main"]
+permissions:
+  contents: read
+jobs:
+  quarantine-write:
+    runs-on: ubuntu-24.04
+    environment: quarantine-writer
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    steps:
+      - run: echo push
+""",
+    "16 RED: dispatch + pull_request combined": """\
+on:
+  workflow_dispatch: {}
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  quarantine-write:
+    runs-on: ubuntu-24.04
+    environment: quarantine-writer
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    steps:
+      - run: echo push
+""",
+    "17 RED: dispatch+push in list form": """\
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  quarantine-write:
+    runs-on: ubuntu-24.04
+    environment: quarantine-writer
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    steps:
+      - run: echo push
+""",
+    "18 RED: workflow-level actions: write hidden behind job replacement": """\
+on: workflow_dispatch
+permissions:
+  contents: read
+  actions: write
+jobs:
+  other:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - run: echo build
 """,
@@ -220,6 +291,10 @@ jobs:
 
 
 EXPECTED_REASONS = {
+    "15 RED: dispatch + push combined": "EXACTLY",
+    "16 RED: dispatch + pull_request combined": "EXACTLY",
+    "17 RED: dispatch+push in list form": "EXACTLY",
+    "18 RED: workflow-level actions: write hidden behind job replacement": "write authority",
     "4 gated job WITHOUT the required package permission": "lost packages: write",
     "11 privileged workflow without workflow_dispatch": "workflow_dispatch",
     "9 disallowed trigger pull_request_target (scalar)": "disallowed triggers",
@@ -239,13 +314,13 @@ def run_family(name: str, wf_text: str) -> None:
         target = tmp / ".github" / "workflows" / "quarantine-writer.yml"
         target.write_text(wf_text)
         privileged = checker.check_workflow(target)
-        if name.startswith(("8", "13", "14")):
+        if name.startswith(("8", "13", "14")) or name.startswith("8b") or name.startswith("8c"):
             assert privileged == [] or privileged == ["quarantine-write"], privileged
             print(f"  GREEN ok: {name}")
         else:
             raise AssertionError(f"RED family unexpectedly passed: {name}")
     except (checker.ContractError, ValueError) as err:
-        assert not name.startswith(("8", "13", "14")), f"GREEN family raised: {name}: {err}"
+        assert not (name.startswith(("8", "13", "14")) or name.startswith("8b") or name.startswith("8c")), f"GREEN family raised: {name}: {err}"
         reason = EXPECTED_REASONS.get(name)
         if reason:
             assert reason in str(err), f"{name}: unexpected rejection reason: {err}"

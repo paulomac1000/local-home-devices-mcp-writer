@@ -134,18 +134,21 @@ def check_workflow(path: Path) -> list:
             wf_scope = {}
         else:
             raise fail(location, "invalid workflow-level permissions configuration")
-    if wf_scope.get("packages") == "write":
-        raise fail(location, "workflow-level packages: write is forbidden "
-                            "(it would leak to any ungated job through inheritance)")
+    leaked = [scope for scope, level in wf_scope.items() if level == "write"]
+    if leaked:
+        raise fail(location, f"workflow-level write authority is forbidden "
+                             f"(it would leak to any ungated job through "
+                             f"inheritance): {sorted(leaked)}: write")
     privileged_jobs = [
         name for name, job in (doc.get("jobs") or {}).items()
         if environment_name(job) == PRIVILEGED_ENV
     ]
-    if privileged_jobs and "workflow_dispatch" not in triggers:
+    if privileged_jobs and triggers != {"workflow_dispatch"}:
         raise fail(location,
-                   "the privileged writer workflow must declare the "
-                   "workflow_dispatch trigger: the release publisher dispatches "
-                   "it, and push/pull_request alone cannot dispatch it")
+                   f"the privileged writer workflow must declare EXACTLY the "
+                   f"workflow_dispatch trigger (dispatch-only contract; push or "
+                   f"pull_request would let unqualified refs execute the "
+                   f"privileged file), got: {sorted(triggers) or 'none'}")
     violations_privileged = []
     for job_name, job in (doc.get("jobs") or {}).items():
         scope = effective_permissions(doc, job)
