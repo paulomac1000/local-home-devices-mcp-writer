@@ -43,8 +43,7 @@ class TestRegistryIsolation:
         before = _file_digest(user_file)
         session_suffix = "usercheck0"
         harness_file = CONF_DIR / f"zz-rehearsal-{session_suffix}.conf"
-        if harness_file.exists():
-            harness_file.unlink()
+        harness_file.unlink(missing_ok=True)
         try:
             dropin = rehearsal_support._install_session_dropin(session_suffix, [15997])
             assert dropin.exists()
@@ -74,15 +73,22 @@ class TestRegistryIsolation:
             # the harness namespace); the refusal path leaves it in place, so
             # the test itself owns its cleanup
             foreign_file.unlink()
-        # a stale harness-format leftover is swept by the next session
+        # a STALE harness-format leftover (abandoned session, old mtime) is
+        # swept by the next session; a FRESH one stays (live session)
         stale_harness = CONF_DIR / "zz-rehearsal-staleold.conf"
         stale_harness.write_text(
             '[[registry]]\nlocation = "127.0.0.1:15995"\ninsecure = true\n',
             encoding="utf-8")
-        rehearsal_support._install_session_dropin("sweeptest", [15995])
+        import os as _os
+        old = _os.stat(stale_harness)
+        _os.utime(stale_harness, (old.st_atime, old.st_mtime - 7200))
+        fresh_state = {"suffix": "freshsessa", "path": None, "ports": []}
+        (CONF_DIR / "zz-rehearsal-freshsessa.conf").unlink(missing_ok=True)
+        rehearsal_support._register_session_ports(fresh_state, [15995])
         assert not stale_harness.exists(), "stale harness drop-in must be swept"
-        rehearsal_support._remove_session_dropin(
-            CONF_DIR / "zz-rehearsal-sweeptest.conf")
+        fresh_file = CONF_DIR / "zz-rehearsal-freshsessa.conf"
+        assert fresh_file.exists(), "a fresh concurrent-session file stays"
+        rehearsal_support._remove_session_dropin(fresh_state["path"])
 
     def test_sequential_sessions_get_unique_resources(self, session_dir: Path) -> None:
         # harness-owned namespace: remove leftovers of aborted earlier runs

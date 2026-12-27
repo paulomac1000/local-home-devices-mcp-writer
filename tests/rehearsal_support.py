@@ -886,7 +886,7 @@ def foreign_image(session_suffix: str, session_dir: Path) -> str:
 
 
 @pytest.fixture(scope="session")
-def quarantine_registry(session_suffix: str, session_dir: Path) -> dict:
+def quarantine_registry(session_dropin_state: dict, session_dir: Path) -> dict:
     """Disposable quarantine-like registry with htpasswd authentication.
 
     Session-unique container name, a free loopback-only host port and a
@@ -929,7 +929,7 @@ def quarantine_registry(session_suffix: str, session_dir: Path) -> dict:
 
 
 @pytest.fixture(scope="session")
-def promotion_registry(session_suffix: str, session_dir: Path) -> dict:
+def promotion_registry(session_dropin_state: dict, session_dir: Path) -> dict:
     """Disposable production-like registry (anonymous) for the promotion."""
     name = f"rehearsal-registry-b-{session_suffix}"
     port = _free_loopback_port()
