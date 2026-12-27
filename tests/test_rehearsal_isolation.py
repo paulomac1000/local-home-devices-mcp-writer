@@ -70,12 +70,13 @@ class TestRegistryIsolation:
         harness_file = self.conf_dir / f"zz-rehearsal-{session_suffix}.conf"
         assert not harness_file.exists()
         try:
-            dropin = rehearsal_support._register_session_dropin(session_suffix, [15997])
+            state = {"suffix": session_suffix, "path": None, "ports": []}
+            dropin = rehearsal_support._register_session_ports(state, [15997])
             assert dropin.exists()
             assert self._digest(user_file) == before, "the user drop-in was modified"
             # the session's own name is already taken: refuse, never overwrite
             try:
-                rehearsal_support._register_session_dropin(session_suffix, [15996])
+                rehearsal_support._register_session_ports(state, [15996])
                 raise AssertionError("setup must refuse a taken session name")
             except RuntimeError:
                 pass
@@ -94,6 +95,7 @@ class TestRegistryIsolation:
         try:
             for index in range(2):
                 suffix = f"{session_suffix}seq{index}"
+                state = {"suffix": suffix, "path": None, "ports": []}
                 # a constant session-suffix implementation would collide here;
                 # each lifecycle owns a distinct name, port and drop-in
                 (self.conf_dir / f"zz-rehearsal-{suffix}.conf").unlink(missing_ok=True)
@@ -102,7 +104,7 @@ class TestRegistryIsolation:
                 self._run_registry(name, port)
                 names.append(name)
                 ports.append(port)
-                dropin = rehearsal_support._register_session_dropin(suffix, [port])
+                dropin = rehearsal_support._register_session_ports(state, [port])
                 dropins.append(dropin)
                 rehearsal_support._wait_registry(port)
             # both lifecycles active at the same time: distinct identities and
