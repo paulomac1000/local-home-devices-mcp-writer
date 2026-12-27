@@ -15,7 +15,7 @@ def session_dir(tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def session_suffix():
-    return rehearsal_support.session_suffix.__wrapped__()
+    return rehearsal_support._session_suffix_value()
 
 
 @pytest.fixture(scope="session")
