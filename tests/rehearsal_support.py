@@ -902,6 +902,8 @@ def candidate_zip(session_dir: Path) -> Path:
             f"source_artifact_id={REAL_ARTIFACT_ID}\n"
             f"source_artifact_name={REAL_ARTIFACT_NAME}\n"
             f"source_provider_head={REVISION}\n"
+            f"tested_writer_revision={os.environ.get('REHEARSAL_WRITER_REVISION', '')}\n"
+            f"tested_publisher_revision={os.environ.get('REHEARSAL_PUBLISHER_REVISION', '')}\n"
             "synthetic_note=NOT exact candidate provider evidence; hosted R6 "
             "requires the exact-main CI artifact\n",
         )

@@ -572,10 +572,15 @@ def test_authorization_failure_is_unobservable(
                  "Read the image config identity from the archive"):
         result = job.run(step_script(wf, WRITER_JOB, name), env)
         assert result.ok, result.proc.stderr
+    before_absent = registry_catalog_digest(
+        quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{rev}")
     result = job.run(step_script(wf, WRITER_JOB, "Classify the quarantine reference before any mutation"), env)
     assert not result.ok
     assert "REF_UNOBSERVABLE" in result.proc.stderr
-    assert "skip_push=true" not in result.outputs
+    assert "skip_push" not in result.outputs, "UNOBSERVABLE must set no push authorization"
+    after_absent = registry_catalog_digest(
+        quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{rev}")
+    assert after_absent == before_absent, "UNOBSERVABLE must not mutate the quarantine reference"
 
 
 def test_registry_conflict_refused_before_mutation(
@@ -617,6 +622,7 @@ def test_registry_conflict_refused_before_mutation(
     before = registry_catalog_digest(quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{rev}")
     result = job.run(step_script(wf, WRITER_JOB, "Classify the quarantine reference before any mutation"), env)
     assert not result.ok and "REF_CONFLICT" in result.proc.stderr
+    assert "skip_push" not in result.outputs, "CONFLICT must set no push authorization"
     after = registry_catalog_digest(quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{rev}")
     assert before == after, "a refused writer must not mutate the reference"
     docker_logout(quarantine_registry["registry"])

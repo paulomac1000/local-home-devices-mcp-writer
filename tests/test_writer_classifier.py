@@ -119,6 +119,7 @@ def test_present_conflicting_config_refuses(tmp_path: Path) -> None:
                              "FAKE_CONFIG_DIGEST": "sha256:" + "b" * 64})
     assert not result.ok
     assert "REF_CONFLICT" in result.proc.stderr
+    assert "skip_push" not in result.outputs, "CONFLICT must set no push authorization"
 
 
 def test_present_but_raw_manifest_unreadable_is_unobservable(tmp_path: Path) -> None:

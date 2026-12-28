@@ -288,7 +288,10 @@ jobs:
 
       - name: Tag and push the exact image into the quarantine package
         id: push
-        if: steps.conflict.outputs.skip_push != 'true'
+        # Only a successful classification may reach the mutation: an
+        # UNOBSERVABLE or CONFLICT classification fails the step, sets no
+        # skip_push output, and this condition can never authorize a push.
+        if: success() && steps.conflict.outputs.skip_push != 'true'
         run: |
           set -euo pipefail
           quarantine_ref="$WRITER_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION"
