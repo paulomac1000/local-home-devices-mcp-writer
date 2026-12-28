@@ -22,10 +22,11 @@ on:
         description: "quarantine repository namespace (must satisfy the isolation contract)"
         required: true
 
+# Least privilege at workflow level: ungated jobs can only inherit read.
+# The single privileged job declares packages: write explicitly at job level
+# and is gated by the quarantine-writer environment.
 permissions:
   contents: read
-  packages: write
-  actions: read
 
 concurrency:
   group: quarantine-write-${{ inputs.revision }}
@@ -36,6 +37,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: quarantine-writer
+    permissions:
+      contents: read
+      packages: write
+      actions: read
     steps:
       # Dispatch inputs are claims from another repository. The isolation
       # contract mirrors the publisher's own guard: on ghcr.io the quarantine
@@ -210,31 +215,83 @@ jobs:
         run: |
           set -euo pipefail
           quarantine_ref="$WRITER_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION"
-          if ! raw_manifest="$(docker buildx imagetools inspect "$quarantine_ref" --raw 2>"$RUNNER_TEMP/inspect.err")"; then
-            if grep -qiE 'not found|no such|manifest unknown' "$RUNNER_TEMP/inspect.err"; then
-              echo "quarantine ref is absent: $quarantine_ref"
-            else
-              echo "REF_UNOBSERVABLE: cannot determine the state of $quarantine_ref" >&2
-              cat "$RUNNER_TEMP/inspect.err" >&2
+          # Reference-bound three-state classifier, reusing the release
+          # publisher's stricter contract (F03):
+          #   rc 0 -> present (digest printed)
+          #   rc 1 -> CONFIRMED absent (an authoritative answer about THIS
+          #           exact reference; the only state that authorizes creation)
+          #   rc 2 -> UNKNOWN (auth, transport, credential-helper or
+          #           wrong-reference diagnostics) — never a create trigger
+          # Matching is literal with an explicit ": " boundary after the
+          # full reference: an unanchored substring search (e.g. "not found")
+          # would misread credential-helper and unrelated-reference errors
+          # as absence and wrongly authorize a push.
+          remote_digest() {
+            local out err
+            err="$(mktemp)"
+            if out="$(docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}' 2>"$err")"; then
+              rm -f "$err"
+              printf '%s' "$out"
+              return 0
+            fi
+            local ref_name="${1%%@*}"
+            while IFS= read -r inspect_line; do
+              case "$inspect_line" in
+                "ERROR: ${ref_name}: not found" \
+                  | "ERROR: ${ref_name}: manifest unknown" \
+                  | "ERROR: ${ref_name}: no such manifest" \
+                  | "ERROR: ${ref_name}: name unknown" \
+                  | "ERROR: "*": ${ref_name}: not found" \
+                  | "ERROR: "*": ${ref_name}: manifest unknown" \
+                  | "ERROR: "*": ${ref_name}: no such manifest" \
+                  | "ERROR: "*": ${ref_name}: name unknown")
+                  rm -f "$err"
+                  return 1
+                  ;;
+              esac
+            done < "$err"
+            cat "$err" >&2
+            rm -f "$err"
+            return 2
+          }
+          inspect_err="$(mktemp)"
+          if registry_digest="$(remote_digest "$quarantine_ref")"; then
+            # Present: the config digest decides conflict vs idempotent.
+            if ! raw_manifest="$(docker buildx imagetools inspect "$quarantine_ref" --raw 2>"$inspect_err")"; then
+              echo "REF_UNOBSERVABLE: cannot read the manifest of $quarantine_ref" >&2
+              cat "$inspect_err" >&2
               exit 1
             fi
-            echo "skip_push=false" >> "$GITHUB_OUTPUT"
-          else
+            rm -f "$inspect_err"
             remote_config="$(printf '%s' "$raw_manifest" | python -c 'import json,sys;print(json.load(sys.stdin)["config"]["digest"])')"
             if [ "$remote_config" != "$CONFIG_ID" ]; then
               echo "REF_CONFLICT: $quarantine_ref config is $remote_config, expected $CONFIG_ID" >&2
               exit 1
             fi
-            registry_digest="$(docker buildx imagetools inspect "$quarantine_ref" --format '{{.Manifest.Digest}}')"
             [[ "$registry_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             echo "skip_push=true" >> "$GITHUB_OUTPUT"
             echo "registry_digest=$registry_digest" >> "$GITHUB_OUTPUT"
             echo "idempotent: $quarantine_ref already carries this image identity"
+          else
+            rc=$?
+            if [ "$rc" -eq 1 ]; then
+              rm -f "$inspect_err"
+              echo "quarantine ref is absent: $quarantine_ref"
+              echo "skip_push=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "REF_UNOBSERVABLE: cannot determine the state of $quarantine_ref" >&2
+              cat "$inspect_err" >&2
+              rm -f "$inspect_err"
+              exit 1
+            fi
           fi
 
       - name: Tag and push the exact image into the quarantine package
         id: push
-        if: steps.conflict.outputs.skip_push != 'true'
+        # Only a successful classification may reach the mutation: an
+        # UNOBSERVABLE or CONFLICT classification fails the step, sets no
+        # skip_push output, and this condition can never authorize a push.
+        if: success() && steps.conflict.outputs.skip_push != 'true'
         run: |
           set -euo pipefail
           quarantine_ref="$WRITER_REGISTRY/$QUARANTINE_REPOSITORY:sha-$REVISION"
