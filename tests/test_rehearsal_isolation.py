@@ -133,13 +133,30 @@ class TestRegistryIsolation:
         for dropin in dropins:
             assert not dropin.exists(), "drop-ins must be removed by ownership"
 
+    def _ps_exact(self, name: str) -> str:
+        listing = subprocess.run(
+            ["docker", "ps", "-a", "--format", "{{.Names}}", "--filter",
+             f"name={name}"],
+            capture_output=True, text=True,
+        )
+        assert listing.returncode == 0
+        return "\n".join(
+            line for line in listing.stdout.splitlines() if line.strip() == name
+        )
+
     def test_readiness_failure_still_cleans_up(
         self, session_suffix: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """Observe the ACTUAL fixture-owned container and drop-in.
+
+        promotion_registry starts its own container named
+        rehearsal-registry-b-<suffix>; on a readiness timeout its finally must
+        remove exactly that container. The test does not start or delete a
+        second registry of its own — it observes the fixture-owned one.
+        """
         suffix = f"{session_suffix}rdy"
+        fixture_owned = f"rehearsal-registry-b-{suffix}"
         (self.conf_dir / f"zz-rehearsal-{suffix}.conf").unlink(missing_ok=True)
-        owned = f"rehearsal-registry-c-{suffix}"
-        self._run_registry(owned)
         monkeypatch.setattr(
             rehearsal_support, "_wait_registry",
             lambda _: (_ for _ in ()).throw(RuntimeError("readiness timeout")),
@@ -152,18 +169,49 @@ class TestRegistryIsolation:
             with pytest.raises(RuntimeError, match="readiness timeout"):
                 next(generator)
         finally:
-            # release every owned resource even when the expected failure
-            # changes: the generator's container and drop-in, and the test's
-            # own registry container
             generator.close()
             rehearsal_support._remove_session_dropin(
                 state["path"], state["content"])
-            subprocess.run(["docker", "rm", "-f", owned], capture_output=True)
-        listing = subprocess.run(
-            ["docker", "ps", "-a", "--format", "{{.Names}}", "--filter",
-             f"name={owned}"],
-            capture_output=True, text=True,
+        assert self._ps_exact(fixture_owned) == "", (
+            f"fixture-owned container {fixture_owned} leaked after readiness failure"
         )
-        assert listing.returncode == 0
-        assert not listing.stdout.strip(), listing.stdout
         assert not (self.conf_dir / f"zz-rehearsal-{suffix}.conf").exists()
+
+    def test_readiness_cleanup_detector_detects_missing_cleanup(
+        self, session_suffix: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Prove the discriminator detects missing cleanup: when the fixture's
+        own docker remove is suppressed, the fixture-owned container remains
+        and the exact observation notices it."""
+        suffix = f"{session_suffix}rdf"
+        fixture_owned = f"rehearsal-registry-b-{suffix}"
+        (self.conf_dir / f"zz-rehearsal-{suffix}.conf").unlink(missing_ok=True)
+        monkeypatch.setattr(
+            rehearsal_support, "_wait_registry",
+            lambda _: (_ for _ in ()).throw(RuntimeError("readiness timeout")),
+        )
+        real_run = subprocess.run
+
+        def no_rm(args, *a, **kw):
+            if isinstance(args, list) and args[:1] == ["docker"] and "rm" in args:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return real_run(args, *a, **kw)
+
+        monkeypatch.setattr(rehearsal_support.subprocess, "run", no_rm)
+        state = {"suffix": suffix, "path": None, "ports": [], "content": ""}
+        generator = rehearsal_support.promotion_registry.__wrapped__(
+            state, Path("/tmp/rehearsal-isolation-session")
+        )
+        try:
+            try:
+                with pytest.raises(RuntimeError, match="readiness timeout"):
+                    next(generator)
+            finally:
+                generator.close()
+            # the observation must notice the leaked fixture-owned container
+            leftovers = self._ps_exact(fixture_owned)
+            assert leftovers != "", "the detector missed a leaked container"
+        finally:
+            real_run(["docker", "rm", "-f", fixture_owned], capture_output=True)
+            rehearsal_support._remove_session_dropin(
+                state["path"], state["content"])

@@ -46,6 +46,14 @@ REAL_ARTIFACT_NAME = "image-eccdd03352af78cadd1d7d9a8e49848e51caf79f"
 REAL_PROVIDER_ARCHIVE_DIGEST = (
     "sha256:5a981a1900815e16a709ec69aea896cad1cac287c8b2be524bba06e199bd98d1"
 )
+# Content digest of the image.tar.gz bytes inside historical artifact
+# 17461609829 (run 50856910245, artifact name image-eccdd033..., provider head
+# 70c1f4dc). The cached/downloaded bytes are verified against this digest
+# before ANY use; a mismatch fails the rehearsal instead of silently
+# qualifying a different payload.
+EXPECTED_HISTORICAL_IMAGE_SHA256 = (
+    "fcf405d53043c3a374b05c57c7ae9d1d8955710c06e2221d09ef48565403c7c9"
+)
 PRODUCTION_REPOSITORY = "paulomac1000/local-home-devices-mcp"
 # Provisioned external sources (reproducibility contract): the rehearsal
 # qualifies the REAL publisher and the REAL canonical materializer, so both
@@ -825,12 +833,31 @@ CACHE_DIR = Path(os.environ.get("REHEARSAL_CACHE_DIR", "/tmp/opencode/rehearsal-
 
 @pytest.fixture(scope="session")
 def candidate_zip(session_dir: Path) -> Path:
-    """Download the real provider artifact once with the GitHub client."""
+    """Repack the HISTORICAL provider payload for the behavioral rehearsal.
+
+    PROVENANCE — this is SYNTHETIC rehearsal input, not candidate provider
+    evidence:
+      * payload bytes come from the historical artifact 17461609829 of run
+        50856910245 (provider head 70c1f4dc, artifact name image-eccdd033...),
+        cached under CACHE_DIR or downloaded with gh on a cold cache;
+      * the cached bytes are bound to that source evidence: their sha256 MUST
+        equal EXPECTED_HISTORICAL_IMAGE_SHA256 before any repackaging; a
+        mismatch or an unavailable payload FAILS the rehearsal (a skipped
+        test is not a pass);
+      * the repackaged ZIP carries a SYNTHETIC metadata file whose revision
+        key is rewritten to the rehearsal revision; explicit provenance lines
+        record the historical source so the payload can never be mistaken for
+        exact candidate provider evidence;
+      * the real candidate qualification (hosted R6) stays bound to the
+        exact-main CI artifact after the PR is merged — this helper never
+        substitutes it.
+    """
     zip_path = _artifact_zip_path(session_dir)
     if zip_path.exists() and zip_path.stat().st_size > 1_000_000:
         return zip_path
     download_dir = CACHE_DIR / "gh-image"
-    if not (download_dir / "image.tar.gz").exists():
+    archive = download_dir / "image.tar.gz"
+    if not archive.exists():
         download_dir.mkdir(parents=True, exist_ok=True)
         result = subprocess.run(
             [
@@ -842,13 +869,42 @@ def candidate_zip(session_dir: Path) -> Path:
             capture_output=True, text=True, timeout=1200,
         )
         if result.returncode != 0:
-            pytest.skip(f"real provider artifact unavailable: {result.stderr.strip()[:200]}")
-    archive = download_dir / "image.tar.gz"
+            raise RuntimeError(
+                "historical provider payload unavailable (run "
+                f"{REAL_RUN_ID}, artifact {REAL_ARTIFACT_ID}): "
+                f"{result.stderr.strip()[:200]} — a missing payload is a "
+                "failed rehearsal, not a skip"
+            )
     if not archive.exists():
-        pytest.skip("downloaded artifact lacks image.tar.gz")
+        raise RuntimeError("downloaded historical artifact lacks image.tar.gz")
+    observed = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if observed != EXPECTED_HISTORICAL_IMAGE_SHA256:
+        raise RuntimeError(
+            "cached/downloaded image.tar.gz does not match the pinned digest "
+            f"of historical artifact {REAL_ARTIFACT_ID}: observed {observed}, "
+            f"expected {EXPECTED_HISTORICAL_IMAGE_SHA256}"
+        )
+    sha_file = download_dir / "image.tar.gz.sha256"
+    if sha_file.exists():
+        recorded = sha_file.read_text(encoding="utf-8").strip().split()[0]
+        if recorded != EXPECTED_HISTORICAL_IMAGE_SHA256:
+            raise RuntimeError(
+                "image.tar.gz.sha256 does not match the pinned digest of "
+                f"historical artifact {REAL_ARTIFACT_ID}: recorded {recorded}"
+            )
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as bundle:
         bundle.write(archive, "image.tar.gz")
-        bundle.writestr("image-metadata.txt", f"revision={REVISION}\n")
+        bundle.writestr(
+            "image-metadata.txt",
+            f"revision={REVISION}\n"
+            "provenance=synthetic-repackaged-historical-artifact\n"
+            f"source_run_id={REAL_RUN_ID}\n"
+            f"source_artifact_id={REAL_ARTIFACT_ID}\n"
+            f"source_artifact_name={REAL_ARTIFACT_NAME}\n"
+            f"source_provider_head={REVISION}\n"
+            "synthetic_note=NOT exact candidate provider evidence; hosted R6 "
+            "requires the exact-main CI artifact\n",
+        )
     return zip_path
 
 

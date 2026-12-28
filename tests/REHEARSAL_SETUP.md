@@ -67,6 +67,16 @@ pristine checkout of the writer revision under test.
        # export REHEARSAL_DECLARED_WRITER_REF=writer-v3
        # export REHEARSAL_DECLARED_WRITER_REVISION=<new-peeled-sha>
 
+## Synthetic rehearsal payload (provenance boundary)
+
+`candidate_zip` repackages the HISTORICAL provider payload (artifact
+17461609829 of run 50856910245, provider head 70c1f4dc, artifact name
+image-eccdd033...) as synthetic rehearsal input. Its bytes are verified
+against the pinned digest of that artifact before any use, and the repackaged
+metadata carries explicit provenance lines. It is NOT exact candidate provider
+evidence: the hosted R6 qualification requires the exact-main CI artifact of
+the merged revision.
+
 ## Run
 
     cd <writer checkout>
