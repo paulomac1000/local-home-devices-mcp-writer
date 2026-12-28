@@ -573,13 +573,13 @@ def test_authorization_failure_is_unobservable(
         result = job.run(step_script(wf, WRITER_JOB, name), env)
         assert result.ok, result.proc.stderr
     before_absent = registry_catalog_digest(
-        quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{rev}")
+        quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{REVISION}")
     result = job.run(step_script(wf, WRITER_JOB, "Classify the quarantine reference before any mutation"), env)
     assert not result.ok
     assert "REF_UNOBSERVABLE" in result.proc.stderr
     assert "skip_push" not in result.outputs, "UNOBSERVABLE must set no push authorization"
     after_absent = registry_catalog_digest(
-        quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{rev}")
+        quarantine_registry["registry"], QUARANTINE_REPOSITORY, f"sha-{REVISION}")
     assert after_absent == before_absent, "UNOBSERVABLE must not mutate the quarantine reference"
 
 
